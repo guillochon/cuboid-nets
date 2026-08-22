@@ -1,5 +1,8 @@
 // sp_engine.h - shared simple-phase search engine, compiled both as plain C
 // (host testing) and CUDA device code. Logic mirrors the validated sp_search.c.
+//
+// NB in {1,2}: fold onto one or two target boxes at once. NB=1 is the
+// original single-box engine. Hole pruning is host-only (--holes), default off.
 #ifndef SP_ENGINE_H
 #define SP_ENGINE_H
 #include <stdint.h>
@@ -22,8 +25,10 @@
 #define DOWN  2
 #define UP    3
 #define MAXR   32
-#define TRCAP  128
+#define TRCAP  256
+#define MAXCELLS 128
 #define ENG_UNRES -1
+#define ENG_NBMAX 2
 
 #ifdef __CUDA_ARCH__
 #define TBL(p,i) __ldg(&(p)[i])
@@ -38,25 +43,32 @@ static HD void mclr (Mask*m, int b){ if(b<64) m->lo&=~(1ULL<<b); else m->hi&=~(1
 static HD int  meqfull(Mask m, int b, Mask full){
     Mask t=m; mset(&t,b); return t.lo==full.lo && t.hi==full.hi; }
 
-// One record type for both prefixes (rows 1..D) and solutions (rows 1..N + bj)
 typedef struct { int16_t si; int8_t bj; int8_t f[MAXR]; int8_t s[MAXR]; } Rec;
 
 typedef struct {
-    const int *STEP, *CELL;
-    const int8_t *FPc;      // flattened [f*4+j]
+    int NB;                 // 1 or 2
+    int holes;              // 0/1; ignored on device
+    const int *STEP[ENG_NBMAX], *CELL[ENG_NBMAX];
+    const int8_t *FPc;
     const int8_t *FPspan;
     int FPn, W, N;
-    Mask FULLM;
+    int ncells[ENG_NBMAX];
+    Mask FULLM[ENG_NBMAX];
     int nc[MAXR];
     int16_t cols[MAXR][4];
-    int16_t st[MAXR][4];
+    int16_t st[ENG_NBMAX][MAXR][4];
     int8_t comp[MAXR][4];
     int8_t ncmp[MAXR];
-    int8_t fs_f[MAXR], fs_s[MAXR];   // fs_s stored relative to prev-row min col
-    Mask mask;
+    int8_t fs_f[MAXR], fs_s[MAXR];
+    Mask mask[ENG_NBMAX];
     uint16_t tr[TRCAP];
     int trn;
     long long nodes;
+#ifndef __CUDA_ARCH__
+    int8_t covcnt[ENG_NBMAX][MAXCELLS];
+    int16_t pre[ENG_NBMAX][MAXCELLS];   // -1, else (r<<2)|i
+    const int8_t *nbr[ENG_NBMAX];       // [cell*4 + dir]
+#endif
 } ECtx;
 
 static HD int e_idxof(ECtx*c, int r, int col){
@@ -73,31 +85,101 @@ static HD int e_idxof(ECtx*c, int r, int col){
     return -1;
 }
 
+#ifndef __CUDA_ARCH__
+static HD int e_hole_escape(ECtx*c, int b, int h, int crow){
+    const int8_t *nbr = c->nbr[b];
+    if(!nbr) return 1;
+    for(int d=0;d<4;d++){
+        int ycell = nbr[h*4+d];
+        int pr = c->pre[b][ycell];
+        if(pr < 0) continue;
+        int rr = pr>>2, ii = pr&3;
+        int cc = c->cols[rr][ii];
+        int s = c->st[b][rr][ii];
+        int pd = -1;
+        for(int k=0;k<4;k++){
+            int ns = TBL(c->STEP[b], 4*s+k);
+            if(TBL(c->CELL[b], ns) == h){ pd = k; break; }
+        }
+        if(pd < 0) continue;
+        int xr = rr, xc = cc;
+        if(pd==RIGHT) xc++;
+        else if(pd==LEFT) xc--;
+        else if(pd==DOWN) xr++;
+        else xr--;
+        if(xr < 0) continue;
+        int j = e_idxof(c, xr, xc);
+        if(j >= 0){
+            if(c->st[b][xr][j] == ENG_UNRES) return 1;
+        } else {
+            if(xr > crow) return 1;
+            if(xr == c->N+1) return 1;
+        }
+    }
+    return 0;
+}
+
+static HD int e_after_cover(ECtx*c, int b, int cell, int crow){
+    if(!c->holes || !c->nbr[b]) return 1;
+    const int8_t *nbr = c->nbr[b];
+    for(int d=0;d<4;d++) c->covcnt[b][nbr[cell*4+d]]++;
+    for(int d=0;d<4;d++){
+        int h = nbr[cell*4+d];
+        if(c->covcnt[b][h]==4 && !mtest(c->mask[b], h)){
+            if(!e_hole_escape(c, b, h, crow)) return 0;
+        }
+    }
+    return 1;
+}
+
+static HD void e_uncover(ECtx*c, int b, int cell){
+    if(!c->nbr[b]) { c->pre[b][cell]=-1; return; }
+    const int8_t *nbr = c->nbr[b];
+    for(int d=0;d<4;d++) c->covcnt[b][nbr[cell*4+d]]--;
+    c->pre[b][cell] = -1;
+}
+#endif
+
 static HD int e_flood(ECtx*c, int r0){
     uint16_t q[TRCAP]; int qn=0;
     for(int i=0;i<c->nc[r0];i++) q[qn++] = (uint16_t)((r0<<2)|i);
     while(qn){
         uint16_t v=q[--qn]; int r=v>>2, i=v&3;
-        if(c->st[r][i]!=ENG_UNRES) continue;
-        int col=c->cols[r][i], s=-1, j;
-        if((j=e_idxof(c,r-1,col))>=0 && c->st[r-1][j]>=0)      s=TBL(c->STEP,4*c->st[r-1][j]+DOWN);
-        else if((j=e_idxof(c,r+1,col))>=0 && c->st[r+1][j]>=0) s=TBL(c->STEP,4*c->st[r+1][j]+UP);
-        else if((j=e_idxof(c,r,col-1))>=0 && c->st[r][j]>=0)   s=TBL(c->STEP,4*c->st[r][j]+RIGHT);
-        else if((j=e_idxof(c,r,col+1))>=0 && c->st[r][j]>=0)   s=TBL(c->STEP,4*c->st[r][j]+LEFT);
-        if(s<0) continue;
-        if((j=e_idxof(c,r-1,col))>=0 && c->st[r-1][j]>=0 && TBL(c->STEP,4*s+UP)   !=c->st[r-1][j]) return 0;
-        if((j=e_idxof(c,r+1,col))>=0 && c->st[r+1][j]>=0 && TBL(c->STEP,4*s+DOWN) !=c->st[r+1][j]) return 0;
-        if((j=e_idxof(c,r,col-1))>=0 && c->st[r][j]>=0   && TBL(c->STEP,4*s+LEFT) !=c->st[r][j])   return 0;
-        if((j=e_idxof(c,r,col+1))>=0 && c->st[r][j]>=0   && TBL(c->STEP,4*s+RIGHT)!=c->st[r][j])   return 0;
-        int b = TBL(c->CELL,s);
-        if(mtest(c->mask,b)) return 0;
+        if(c->st[0][r][i]!=ENG_UNRES) continue;
+        int col=c->cols[r][i], j, have=0, nr=0, ni=0, dir=0;
+        if((j=e_idxof(c,r-1,col))>=0 && c->st[0][r-1][j]>=0){ have=1; nr=r-1; ni=j; dir=DOWN; }
+        else if((j=e_idxof(c,r+1,col))>=0 && c->st[0][r+1][j]>=0){ have=1; nr=r+1; ni=j; dir=UP; }
+        else if((j=e_idxof(c,r,col-1))>=0 && c->st[0][r][j]>=0){ have=1; nr=r; ni=j; dir=RIGHT; }
+        else if((j=e_idxof(c,r,col+1))>=0 && c->st[0][r][j]>=0){ have=1; nr=r; ni=j; dir=LEFT; }
+        if(!have) continue;
+        int s[ENG_NBMAX];
+        for(int b=0;b<c->NB;b++) s[b]=TBL(c->STEP[b], 4*c->st[b][nr][ni]+dir);
+        for(int b=0;b<c->NB;b++){
+            if((j=e_idxof(c,r-1,col))>=0 && c->st[0][r-1][j]>=0 && TBL(c->STEP[b],4*s[b]+UP)   !=c->st[b][r-1][j]) return 0;
+            if((j=e_idxof(c,r+1,col))>=0 && c->st[0][r+1][j]>=0 && TBL(c->STEP[b],4*s[b]+DOWN) !=c->st[b][r+1][j]) return 0;
+            if((j=e_idxof(c,r,col-1))>=0 && c->st[0][r][j]>=0   && TBL(c->STEP[b],4*s[b]+LEFT) !=c->st[b][r][j])   return 0;
+            if((j=e_idxof(c,r,col+1))>=0 && c->st[0][r][j]>=0   && TBL(c->STEP[b],4*s[b]+RIGHT)!=c->st[b][r][j])   return 0;
+            int cell = TBL(c->CELL[b], s[b]);
+            if(mtest(c->mask[b], cell)) return 0;
+        }
         if(c->trn>=TRCAP) return 0;
-        c->st[r][i]=(int16_t)s; mset(&c->mask,b); c->tr[c->trn++]=v;
+        for(int b=0;b<c->NB;b++){
+            c->st[b][r][i]=(int16_t)s[b];
+            mset(&c->mask[b], TBL(c->CELL[b], s[b]));
+        }
+        c->tr[c->trn++]=v;
+#ifndef __CUDA_ARCH__
+        for(int b=0;b<c->NB;b++){
+            int cell = TBL(c->CELL[b], s[b]);
+            c->pre[b][cell] = (int16_t)v;
+            if(!e_after_cover(c, b, cell, r0)) return 0;
+        }
+#endif
         if(qn>=TRCAP-4) return 0;
-        if((j=e_idxof(c,r-1,col))>=0 && c->st[r-1][j]==ENG_UNRES) q[qn++]=(uint16_t)(((r-1)<<2)|j);
-        if((j=e_idxof(c,r+1,col))>=0 && c->st[r+1][j]==ENG_UNRES) q[qn++]=(uint16_t)(((r+1)<<2)|j);
-        if((j=e_idxof(c,r,col-1))>=0 && c->st[r][j]==ENG_UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
-        if((j=e_idxof(c,r,col+1))>=0 && c->st[r][j]==ENG_UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
+        if((j=e_idxof(c,r-1,col))>=0 && c->st[0][r-1][j]==ENG_UNRES) q[qn++]=(uint16_t)(((r-1)<<2)|j);
+        if((j=e_idxof(c,r+1,col))>=0 && c->st[0][r+1][j]==ENG_UNRES) q[qn++]=(uint16_t)(((r+1)<<2)|j);
+        if((j=e_idxof(c,r,col-1))>=0 && c->st[0][r][j]==ENG_UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
+        if((j=e_idxof(c,r,col+1))>=0 && c->st[0][r][j]==ENG_UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
     }
     return 1;
 }
@@ -106,8 +188,17 @@ static HD void e_unwind(ECtx*c, int mark){
     while(c->trn > mark){
         uint16_t v=c->tr[--c->trn];
         int r=v>>2, i=v&3;
-        mclr(&c->mask, TBL(c->CELL,c->st[r][i]));
-        c->st[r][i]=ENG_UNRES;
+        for(int b=0;b<c->NB;b++){
+#ifndef __CUDA_ARCH__
+            int cell = TBL(c->CELL[b], c->st[b][r][i]);
+            if(c->holes) e_uncover(c, b, cell);
+            else c->pre[b][cell] = -1;
+            mclr(&c->mask[b], cell);
+#else
+            mclr(&c->mask[b], TBL(c->CELL[b], c->st[b][r][i]));
+#endif
+            c->st[b][r][i]=ENG_UNRES;
+        }
     }
 }
 
@@ -128,7 +219,10 @@ static HD int e_place_row(ECtx*c, int r, int f, int s){
     }
     for(int k=0;k<c->ncmp[pr];k++) if(!((touched>>k)&1)) return 0;
     c->nc[r]=4;
-    for(int j=0;j<4;j++){ c->cols[r][j]=(int16_t)ncand[j]; c->st[r][j]=ENG_UNRES; }
+    for(int j=0;j<4;j++){
+        c->cols[r][j]=(int16_t)ncand[j];
+        for(int b=0;b<c->NB;b++) c->st[b][r][j]=ENG_UNRES;
+    }
     int lab[8], nl=0;
     for(int k=0;k<8;k++) lab[k]=-1;
     for(int j=0;j<4;j++){
@@ -140,12 +234,29 @@ static HD int e_place_row(ECtx*c, int r, int f, int s){
     return 1;
 }
 
-static HD void e_init(ECtx*c, int start_state){
+// ss[0..NB) start states, one per box.
+static HD void e_init(ECtx*c, const int *ss){
     for(int r=0;r<MAXR;r++) c->nc[r]=0;
-    c->mask.lo=0; c->mask.hi=0; c->trn=0; c->nodes=0;
-    c->nc[0]=1; c->cols[0][0]=0; c->st[0][0]=(int16_t)start_state;
+    c->trn=0; c->nodes=0;
+    for(int b=0;b<c->NB;b++){ c->mask[b].lo=0; c->mask[b].hi=0; }
+#ifndef __CUDA_ARCH__
+    memset(c->covcnt, 0, sizeof(c->covcnt));
+    memset(c->pre, 0xFF, sizeof(c->pre));
+#endif
+    c->nc[0]=1; c->cols[0][0]=0;
     c->comp[0][0]=0; c->ncmp[0]=1;
-    mset(&c->mask, TBL(c->CELL,start_state));
+    for(int b=0;b<c->NB;b++){
+        c->st[b][0][0]=(int16_t)ss[b];
+        mset(&c->mask[b], TBL(c->CELL[b], ss[b]));
+#ifndef __CUDA_ARCH__
+        int cell = TBL(c->CELL[b], ss[b]);
+        c->pre[b][cell] = 0;
+        if(c->holes && c->nbr[b]){
+            const int8_t *nbr = c->nbr[b];
+            for(int d=0;d<4;d++) c->covcnt[b][nbr[cell*4+d]]++;
+        }
+#endif
+    }
 }
 
 static HD int e_replay(ECtx*c, const Rec*p, int Dp){
@@ -158,10 +269,19 @@ static HD int e_replay(ECtx*c, const Rec*p, int Dp){
     return 1;
 }
 
+static HD int e_bottom_ok(ECtx*c, int j){
+    for(int b=0;b<c->NB;b++){
+        int s2=TBL(c->STEP[b],4*c->st[b][c->N][j]+DOWN);
+        int cell=TBL(c->CELL[b],s2);
+        if(mtest(c->mask[b],cell)) return 0;
+        if(!meqfull(c->mask[b],cell,c->FULLM[b])) return 0;
+    }
+    return 1;
+}
+
 // Iterative DFS from row rstart. At r==rstop, records a Rec:
 //   rstop == N+1 : solutions (rows complete; one Rec per valid bottom cap)
 //   rstop <= N   : prefixes (rows 1..rstop-1 chosen; bj = -1)
-// Records to out[] via atomic counter; on overflow keeps counting only.
 static HD void e_search(ECtx*c, int rstart, int rstop, int si,
                         Rec*out, unsigned long long *outn, unsigned long long outcap){
     int cand[MAXR], mark[MAXR];
@@ -173,10 +293,7 @@ static HD void e_search(ECtx*c, int rstart, int rstop, int si,
             if(rstop == c->N+1){
                 if(c->ncmp[c->N]==1){
                     for(int j=0;j<4;j++){
-                        int s2=TBL(c->STEP,4*c->st[c->N][j]+DOWN);
-                        int b=TBL(c->CELL,s2);
-                        if(mtest(c->mask,b)) continue;
-                        if(!meqfull(c->mask,b,c->FULLM)) continue;
+                        if(!e_bottom_ok(c,j)) continue;
                         unsigned long long idx = REC_IDX(outn);
                         if(idx < outcap){
                             Rec *o=&out[idx];
@@ -221,8 +338,6 @@ static HD void e_search(ECtx*c, int rstart, int rstop, int si,
     }
 }
 
-// Host helper (also compiled by nvcc host pass). Keep it HD so the CUDA
-// preprocessor does not drop the definition under __CUDA_ARCH__.
 static HD int eng_gen_footprints(int W, int8_t*FPc, int8_t*FPspan, int maxfp){
     int n=0;
     for(int c1=1;c1<=W;c1++)for(int c2=c1+1;c2<=W;c2++)for(int c3=c2+1;c3<=W;c3++){
@@ -234,5 +349,18 @@ static HD int eng_gen_footprints(int W, int8_t*FPc, int8_t*FPspan, int maxfp){
         n++;
     }
     return n;
+}
+
+static HD void e_bind_single(ECtx*c, const int *STEP, const int *CELL, Mask FULLM, int ncells){
+    c->NB = 1;
+    c->holes = 0;
+    c->STEP[0]=STEP; c->CELL[0]=CELL;
+    c->STEP[1]=0; c->CELL[1]=0;
+    c->FULLM[0]=FULLM;
+    c->ncells[0]=ncells;
+    c->ncells[1]=0;
+#ifndef __CUDA_ARCH__
+    c->nbr[0]=0; c->nbr[1]=0;
+#endif
 }
 #endif // SP_ENGINE_H

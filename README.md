@@ -46,7 +46,7 @@ the same inputs — output after `sp_dedupe.py` must match exactly.
 |-----------------|--------------|
 | gen_tables.py   | builds fold-step lookup tables for a target box: `python3 gen_tables.py A B C` |
 | search.c        | stacked-net searcher (family exhausted by the paper; useful for verification) |
-| sp_search.c     | simple-phase searcher, OpenMP. `./sp_search tables.txt N [W] [D] [lo] [hi]` |
+| sp_search.c     | simple-phase searcher, OpenMP. `./sp_search tablesA.txt N [W] [D] [lo] [hi] [tablesB.txt] [--holes]` |
 | sp_engine.h     | shared host/device engine (iterative DFS) — the tested kernel body |
 | sp_host_test.c  | runs the exact kernel logic on CPU; for equivalence checks |
 | sp_gpu.cu       | CUDA port: host phase-1 → persistent-thread kernel with work-stealing |
@@ -56,10 +56,12 @@ the same inputs — output after `sp_dedupe.py` must match exactly.
 | transfer.py     | transfer-matrix prototype (layer-state discovery, eigenvalue checks) |
 
 Arguments: `N` = layers of the N×1×1 cuboid (area 4N+2 must equal the target
-box's area). `W` = max layer-footprint span (default 7; W=9 verified to give
-identical results). `D` = frontier depth: 0 = plain DFS, ≥1 = two-phase with
-OpenMP across prefixes (CPU) or work-stealing (GPU); use 4-6 on CPU, 6-8 on
-GPU. `lo hi` = slice of start states, for checkpointed long runs.
+box's area). `W` = max layer-footprint span (default 7; production dual runs
+use 7). `D` = frontier depth: 0 = plain DFS, ≥1 = two-phase with OpenMP
+across prefixes (CPU) or work-stealing (GPU). `lo hi` = slice of box-A start
+states. Optional `tablesB.txt` enables dual-target mode (fold onto A and B
+together; `D` is ignored). `--holes` turns on dead-region pruning (off by
+default). See `VALIDATION.md` for gates and the area-102 dual plan.
 
 ## The open target: area 102
 

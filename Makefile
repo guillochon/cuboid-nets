@@ -27,15 +27,17 @@ clean:
 	rm -f search sp_search sp_host_test sp_gpu
 
 # ---------------------------------------------------------------------------
-# Workflow for the open area-102 target (see RESULTS.md):
-#   python3 gen_tables.py 12 3 1      # 25x1x1 partner boxes
-#   python3 gen_tables.py 9 3 2
-#   python3 gen_tables.py 7 3 3
-#   ./sp_search tables_12_3_1.txt 25 9 6 > sp_25_1231.txt  # expect 81 nets
-#   python3 sp_dedupe.py sp_25_1231.txt                    # validates vs paper
-#   python3 check_3way.py sp_25_1231.txt 9 3 2             # §6.1 shortcut
-#   python3 check_3way.py sp_25_1231.txt 7 3 3
-#   ./sp_search tables_9_3_2.txt  25 9 6 > sp_25_932.txt  # unfinished in paper
-#   ./sp_search tables_7_3_3.txt  25 9 6 > sp_25_733.txt  # unfinished in paper
-# CPU: sp_search with D>=4 uses all cores via OpenMP (task-split when N-5>D).
+# Dual-embedding 3-way search (see VALIDATION.md). GPU is not the production path.
+#   ./sp_search tablesA.txt N [W] [D] [lo] [hi] [tablesB.txt] [--holes]
+#   W=7 for production. Dual mode: D ignored (run as 0); lo/hi slice A's starts;
+#   inner loop is ALL states of B. --holes is dead-region pruning (default off).
+#
+# Area 106 ground truth (expect 40):
+#   python3 gen_tables.py 17 2 1 && python3 gen_tables.py 8 5 1
+#   ./sp_search tables_17_2_1.txt 26 7 0 0 106 tables_8_5_1.txt --holes > sols_106.txt
+#
+# Area 102 (three dual runs, cheapest first):
+#   ./sp_search tables_12_3_1.txt 25 7 0 <lo> <hi> tables_9_3_2.txt --holes
+#   ./sp_search tables_12_3_1.txt 25 7 0 <lo> <hi> tables_7_3_3.txt --holes
+#   ./sp_search tables_9_3_2.txt  25 7 0 <lo> <hi> tables_7_3_3.txt --holes
 # ---------------------------------------------------------------------------

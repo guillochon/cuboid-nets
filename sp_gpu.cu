@@ -63,12 +63,14 @@ __global__ void phase2_kernel(const int* __restrict__ STEP, const int* __restric
                               unsigned long long*next, unsigned long long*gnodes, int rstop)
 {
     ECtx c;
-    c.STEP=STEP; c.CELL=CELL; c.FPc=FPc; c.FPspan=FPspan;
-    c.FPn=FPn; c.W=W; c.N=N; c.FULLM=FULLM;
+    e_bind_single(&c, STEP, CELL, FULLM, 0);
+    c.FPc=FPc; c.FPspan=FPspan;
+    c.FPn=FPn; c.W=W; c.N=N;
     for(;;){
         unsigned long long k = atomicAdd(next, 1ULL);
         if(k >= npfx) break;
-        e_init(&c, starts[pfx[k].si]);
+        int ss = starts[pfx[k].si];
+        e_init(&c, &ss);
         if(e_replay(&c, &pfx[k], D))
             e_search(&c, D+1, rstop, pfx[k].si, sols, nsol, solcap);
         atomicAdd(gnodes, (unsigned long long)c.nodes);
@@ -81,9 +83,13 @@ static int FPn;
 
 static void print_sol(const Rec*p){
     ECtx c;
-    c.STEP=STEP; c.CELL=CELL; c.FPc=FPc; c.FPspan=FPspan;
+    Mask FULLM={0,0};
+    for(int b=0;b<ncells;b++) mset(&FULLM,b);
+    e_bind_single(&c, STEP, CELL, FULLM, ncells);
+    c.FPc=FPc; c.FPspan=FPspan;
     c.FPn=FPn; c.W=W; c.N=N;
-    e_init(&c, starts[p->si]);
+    int ss[2]={starts[p->si],0};
+    e_init(&c, ss);
     if(!e_replay(&c, p, N)){ fprintf(stderr,"replay fail\n"); exit(1); }
     printf("0 0");
     for(int r=1;r<=N;r++) for(int i=0;i<4;i++) printf(" %d %d", r, c.cols[r][i]);
@@ -116,9 +122,11 @@ int main(int argc,char**argv){
     long long hnodes=0;
     for(int si=lo; si<hi && si<nstarts; si++){
         ECtx c;
-        c.STEP=STEP; c.CELL=CELL; c.FPc=FPc; c.FPspan=FPspan;
-        c.FPn=FPn; c.W=W; c.N=N; c.FULLM=FULLM;
-        e_init(&c, starts[si]);
+        e_bind_single(&c, STEP, CELL, FULLM, ncells);
+        c.FPc=FPc; c.FPspan=FPspan;
+        c.FPn=FPn; c.W=W; c.N=N;
+        int ss[2]={starts[si],0};
+        e_init(&c, ss);
         e_search(&c, 1, D+1, si, pfx, &pn, pcap);
         hnodes += c.nodes;
     }

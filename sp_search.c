@@ -1,24 +1,17 @@
 // Simple-phase net search: DFS over layer footprints of the Nx1x1 cuboid
-// while folding onto a target cuboid.
+// while folding onto one or two target cuboids.
 //
-// Model: a simple-phase net = top cap (1 neighbour) + N rows, where row r
-// holds the 4 cells of ring r at columns with distinct residues mod 4,
-// + bottom cap. Pieces of a row may connect only via adjacent rows, so we
-// track connectivity components; every component of the current row must be
-// touched by the next row. Fold states are resolved lazily ("deferred"):
-// a piece not touching the row above stays unresolved until a later row
-// glues to it from below, then resolution floods through it.
-//
-// Usage: ./sp_search tables.txt N [W] [D] [lo] [hi]
+// Usage: ./sp_search tablesA.txt N [W] [D] [lo] [hi] [tablesB.txt] [--holes]
 //   W = max footprint span (default 7), D = frontier depth (0 = plain DFS)
-//   lo,hi = slice of start states.
+//   lo,hi = slice of box-A start states.
+//   tablesB: dual-target mode (fold onto A and B together). D is ignored (run as 0).
+//   --holes: dead-region pruning (default off).
 // Solutions printed one per line as "r c r c ..." cell pairs.
-//
-// Compile: gcc -O3 -fopenmp -o sp_search sp_search.c
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <ctype.h>
 #include <pthread.h>
 #include <unistd.h>
 #ifdef _OPENMP
@@ -31,13 +24,18 @@
 #define UP    3
 #define MAXR   40
 #define MAXFP  128
+#define MAXCELLS 128
 #define UNRES  -1
+#define NBMAX  2
 
 typedef unsigned __int128 u128;
 
-static int *STEP, *CELL, nstates, ncells, nstarts, *starts;
+static int NB = 1, g_holes = 0;
+static int *STEP[NBMAX], *CELL[NBMAX], *starts[NBMAX];
+static int nstates[NBMAX], ncells[NBMAX], nstarts[NBMAX];
 static int N, W = 7, D = 0;
-static u128 FULL;
+static u128 FULL[NBMAX];
+static int8_t g_nbr[NBMAX][MAXCELLS][4];
 
 static int FPn;
 static int8_t FPc[MAXFP][4];
@@ -46,15 +44,17 @@ static int8_t FPspan[MAXFP];
 typedef struct {
     int nc[MAXR];
     int cols[MAXR][4];
-    int st[MAXR][4];          // fold state id or UNRES
-    int8_t comp[MAXR][4];     // component labels of row r cells
+    int st[NBMAX][MAXR][4];
+    int8_t comp[MAXR][4];
     int8_t ncomp[MAXR];
-    int8_t fs_f[MAXR], fs_s[MAXR];  // chosen (footprint,shift) per row
-    u128 mask;
-    uint16_t tr[1024];        // resolution trail: (r<<2)|i
+    int8_t fs_f[MAXR], fs_s[MAXR];
+    u128 mask[NBMAX];
+    uint16_t tr[1024];
     int trn;
     long long nodes, sols;
     FILE *out;
+    int8_t covcnt[NBMAX][MAXCELLS];
+    int16_t pre[NBMAX][MAXCELLS];
 } CTX;
 
 static void gen_footprints(void){
@@ -68,39 +68,120 @@ static void gen_footprints(void){
     }
 }
 
+static int load_tables(const char *path, int b){
+    FILE *f = fopen(path, "r");
+    if(!f){ fprintf(stderr,"cannot open %s\n", path); return 0; }
+    if(fscanf(f,"%d %d %d",&nstates[b],&ncells[b],&nstarts[b])!=3) return 0;
+    STEP[b] = malloc(sizeof(int)*4*nstates[b]);
+    CELL[b] = malloc(sizeof(int)*nstates[b]);
+    starts[b] = malloc(sizeof(int)*nstarts[b]);
+    for(int i=0;i<4*nstates[b];i++) if(fscanf(f,"%d",&STEP[b][i])!=1) return 0;
+    for(int i=0;i<nstates[b];i++)   if(fscanf(f,"%d",&CELL[b][i])!=1) return 0;
+    for(int i=0;i<nstarts[b];i++)   if(fscanf(f,"%d",&starts[b][i])!=1) return 0;
+    fclose(f);
+    if(ncells[b] > MAXCELLS){ fprintf(stderr,"ncells too large\n"); return 0; }
+    FULL[b] = (((u128)1)<<ncells[b])-1;
+    int seen[MAXCELLS];
+    for(int i=0;i<ncells[b];i++) seen[i]=0;
+    for(int s=0;s<nstates[b];s++){
+        int cell = CELL[b][s];
+        if(seen[cell]) continue;
+        seen[cell]=1;
+        for(int d=0;d<4;d++) g_nbr[b][cell][d] = (int8_t)CELL[b][STEP[b][4*s+d]];
+    }
+    return 1;
+}
+
 static inline int idxof(CTX*c, int r, int col){
     if(r<0 || r>N+1) return -1;
     for(int i=0;i<c->nc[r];i++) if(c->cols[r][i]==col) return i;
     return -1;
 }
 
-// Flood-resolve fold states starting from newly placed row r0.
-// Returns 0 on conflict (collision or inconsistent gluing), 1 otherwise.
+static int hole_has_escape(CTX*c, int b, int h, int crow){
+    for(int d=0;d<4;d++){
+        int ycell = g_nbr[b][h][d];
+        int pr = c->pre[b][ycell];
+        if(pr < 0) continue;
+        int rr = pr>>2, ii = pr&3;
+        int cc = c->cols[rr][ii];
+        int s = c->st[b][rr][ii];
+        int pd = -1;
+        for(int k=0;k<4;k++){
+            if(CELL[b][STEP[b][4*s+k]] == h){ pd = k; break; }
+        }
+        if(pd < 0) continue;
+        int xr = rr, xc = cc;
+        if(pd==RIGHT) xc++;
+        else if(pd==LEFT) xc--;
+        else if(pd==DOWN) xr++;
+        else xr--;
+        if(xr < 0) continue;
+        int j = idxof(c, xr, xc);
+        if(j >= 0){
+            if(c->st[b][xr][j] == UNRES) return 1;
+        } else {
+            if(xr > crow) return 1;
+            if(xr == N+1) return 1;
+        }
+    }
+    return 0;
+}
+
+static int after_cover(CTX*c, int b, int cell, int crow){
+    if(!g_holes) return 1;
+    for(int d=0;d<4;d++) c->covcnt[b][g_nbr[b][cell][d]]++;
+    for(int d=0;d<4;d++){
+        int h = g_nbr[b][cell][d];
+        if(c->covcnt[b][h]==4 && !(c->mask[b] & ((u128)1<<h))){
+            if(!hole_has_escape(c, b, h, crow)) return 0;
+        }
+    }
+    return 1;
+}
+
+static void uncover(CTX*c, int b, int cell){
+    for(int d=0;d<4;d++) c->covcnt[b][g_nbr[b][cell][d]]--;
+    c->pre[b][cell] = -1;
+}
+
 static int flood(CTX*c, int r0){
     uint16_t q[512]; int qn=0;
     for(int i=0;i<c->nc[r0];i++) q[qn++] = (uint16_t)((r0<<2)|i);
     while(qn){
         uint16_t v=q[--qn]; int r=v>>2, i=v&3;
-        if(c->st[r][i]!=UNRES) continue;
-        int col=c->cols[r][i], s=-1, j;
-        if((j=idxof(c,r-1,col))>=0 && c->st[r-1][j]>=0)      s=STEP[4*c->st[r-1][j]+DOWN];
-        else if((j=idxof(c,r+1,col))>=0 && c->st[r+1][j]>=0) s=STEP[4*c->st[r+1][j]+UP];
-        else if((j=idxof(c,r,col-1))>=0 && c->st[r][j]>=0)   s=STEP[4*c->st[r][j]+RIGHT];
-        else if((j=idxof(c,r,col+1))>=0 && c->st[r][j]>=0)   s=STEP[4*c->st[r][j]+LEFT];
-        if(s<0) continue;      // not yet reachable; will be re-pushed on neighbour resolve
-        // consistency with every resolved neighbour
-        if((j=idxof(c,r-1,col))>=0 && c->st[r-1][j]>=0 && STEP[4*s+UP]   !=c->st[r-1][j]) return 0;
-        if((j=idxof(c,r+1,col))>=0 && c->st[r+1][j]>=0 && STEP[4*s+DOWN] !=c->st[r+1][j]) return 0;
-        if((j=idxof(c,r,col-1))>=0 && c->st[r][j]>=0   && STEP[4*s+LEFT] !=c->st[r][j])   return 0;
-        if((j=idxof(c,r,col+1))>=0 && c->st[r][j]>=0   && STEP[4*s+RIGHT]!=c->st[r][j])   return 0;
-        u128 bit = (u128)1 << CELL[s];
-        if(c->mask & bit) return 0;
-        c->st[r][i]=s; c->mask|=bit; c->tr[c->trn++] = v;
-        // wake unresolved placed neighbours
-        if((j=idxof(c,r-1,col))>=0 && c->st[r-1][j]==UNRES) q[qn++]=(uint16_t)(((r-1)<<2)|j);
-        if((j=idxof(c,r+1,col))>=0 && c->st[r+1][j]==UNRES) q[qn++]=(uint16_t)(((r+1)<<2)|j);
-        if((j=idxof(c,r,col-1))>=0 && c->st[r][j]==UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
-        if((j=idxof(c,r,col+1))>=0 && c->st[r][j]==UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
+        if(c->st[0][r][i]!=UNRES) continue;
+        int col=c->cols[r][i], j, have=0, nr=0, ni=0, dir=0;
+        if((j=idxof(c,r-1,col))>=0 && c->st[0][r-1][j]>=0){ have=1; nr=r-1; ni=j; dir=DOWN; }
+        else if((j=idxof(c,r+1,col))>=0 && c->st[0][r+1][j]>=0){ have=1; nr=r+1; ni=j; dir=UP; }
+        else if((j=idxof(c,r,col-1))>=0 && c->st[0][r][j]>=0){ have=1; nr=r; ni=j; dir=RIGHT; }
+        else if((j=idxof(c,r,col+1))>=0 && c->st[0][r][j]>=0){ have=1; nr=r; ni=j; dir=LEFT; }
+        if(!have) continue;
+        int s[NBMAX];
+        for(int b=0;b<NB;b++) s[b]=STEP[b][4*c->st[b][nr][ni]+dir];
+        int fail=0;
+        for(int b=0;b<NB && !fail;b++){
+            if((j=idxof(c,r-1,col))>=0 && c->st[0][r-1][j]>=0 && STEP[b][4*s[b]+UP]   !=c->st[b][r-1][j]) fail=1;
+            if((j=idxof(c,r+1,col))>=0 && c->st[0][r+1][j]>=0 && STEP[b][4*s[b]+DOWN] !=c->st[b][r+1][j]) fail=1;
+            if((j=idxof(c,r,col-1))>=0 && c->st[0][r][j]>=0   && STEP[b][4*s[b]+LEFT] !=c->st[b][r][j])   fail=1;
+            if((j=idxof(c,r,col+1))>=0 && c->st[0][r][j]>=0   && STEP[b][4*s[b]+RIGHT]!=c->st[b][r][j])   fail=1;
+            if(c->mask[b] & ((u128)1 << CELL[b][s[b]])) fail=1;
+        }
+        if(fail) return 0;
+        for(int b=0;b<NB;b++){
+            c->st[b][r][i]=s[b];
+            c->mask[b] |= (u128)1 << CELL[b][s[b]];
+        }
+        c->tr[c->trn++] = v;
+        for(int b=0;b<NB;b++){
+            int cell = CELL[b][s[b]];
+            c->pre[b][cell] = (int16_t)v;
+            if(!after_cover(c, b, cell, r0)) return 0;
+        }
+        if((j=idxof(c,r-1,col))>=0 && c->st[0][r-1][j]==UNRES) q[qn++]=(uint16_t)(((r-1)<<2)|j);
+        if((j=idxof(c,r+1,col))>=0 && c->st[0][r+1][j]==UNRES) q[qn++]=(uint16_t)(((r+1)<<2)|j);
+        if((j=idxof(c,r,col-1))>=0 && c->st[0][r][j]==UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
+        if((j=idxof(c,r,col+1))>=0 && c->st[0][r][j]==UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
     }
     return 1;
 }
@@ -109,12 +190,16 @@ static void unwind(CTX*c, int mark){
     while(c->trn > mark){
         uint16_t v = c->tr[--c->trn];
         int r=v>>2, i=v&3;
-        c->mask &= ~((u128)1 << CELL[c->st[r][i]]);
-        c->st[r][i] = UNRES;
+        for(int b=0;b<NB;b++){
+            int cell = CELL[b][c->st[b][r][i]];
+            if(g_holes) uncover(c, b, cell);
+            else c->pre[b][cell] = -1;
+            c->mask[b] &= ~((u128)1 << cell);
+            c->st[b][r][i] = UNRES;
+        }
     }
 }
 
-// tiny union-find
 static inline int uf_find(int*p,int x){ while(p[x]!=x){p[x]=p[p[x]];x=p[x];} return x; }
 static inline void uf_union(int*p,int a,int b){ a=uf_find(p,a);b=uf_find(p,b); if(a!=b)p[a]=b; }
 
@@ -129,12 +214,10 @@ static void emit(CTX*c, int bcol){
     }
 }
 
-// try to place row r with footprint f at shift s; returns 1 if placed (caller must undo)
 static int place_row(CTX*c, int r, int f, int s){
     int pr = r-1;
     int ncand[4];
     for(int j=0;j<4;j++) ncand[j] = s + FPc[f][j];
-    // component-touch: every component of row pr must share a column with new row
     int touched = 0;
     int par[8]; for(int k=0;k<8;k++) par[k]=k;
     for(int j=0;j<3;j++) if(ncand[j+1]==ncand[j]+1) uf_union(par,4+j,4+j+1);
@@ -145,10 +228,11 @@ static int place_row(CTX*c, int r, int f, int s){
         }
     }
     for(int k=0;k<c->ncomp[pr];k++) if(!(touched>>k & 1)) return 0;
-    // place
     c->nc[r]=4;
-    for(int j=0;j<4;j++){ c->cols[r][j]=ncand[j]; c->st[r][j]=UNRES; }
-    // new component labels
+    for(int j=0;j<4;j++){
+        c->cols[r][j]=ncand[j];
+        for(int b=0;b<NB;b++) c->st[b][r][j]=UNRES;
+    }
     int lab[8], nl=0;
     for(int k=0;k<8;k++) lab[k]=-1;
     for(int j=0;j<4;j++){
@@ -163,21 +247,22 @@ static int place_row(CTX*c, int r, int f, int s){
 typedef struct { int si; int8_t f[16], s[16]; } Prefix;
 
 static void dfs(CTX*c, int r);
-static void init_ctx(CTX*c, int si, FILE*out);
+static void init_ctx(CTX*c, int s0, int s1, FILE*out);
 static int replay(CTX*c, Prefix*p);
 
 static void finish(CTX*c){
-    // bottom cap: below any of the 4 columns of row N
     for(int j=0;j<4;j++){
-        int s = STEP[4*c->st[N][j]+DOWN];
-        u128 bit = (u128)1 << CELL[s];
-        if(c->mask & bit) continue;
-        if((c->mask|bit) != FULL) continue;   // paranoia; should always be FULL
-        emit(c, c->cols[N][j]);
+        int ok=1;
+        for(int b=0;b<NB;b++){
+            int s = STEP[b][4*c->st[b][N][j]+DOWN];
+            u128 bit = (u128)1 << CELL[b][s];
+            if(c->mask[b] & bit){ ok=0; break; }
+            if((c->mask[b]|bit) != FULL[b]){ ok=0; break; }
+        }
+        if(ok) emit(c, c->cols[N][j]);
     }
 }
 
-// prefix recording for two-phase mode
 static Prefix *prefixes = NULL;
 static long long npfx = 0, cappfx = 0;
 static int phase1 = 0, cur_si = 0;
@@ -220,8 +305,6 @@ static void add_p2(long long nodes, long long sols){
     g_p2sols += sols;
 }
 
-// Split fat trees: spawn a task per child until g_cutoff, then serial DFS.
-// Sibling tasks can be stolen so 16 cores are not stuck in one 19-row search.
 static void dfs_split(CTX *c, int r){
     if(r > N){
         if(c->ncomp[N]==1) finish(c);
@@ -259,7 +342,7 @@ static void dfs_split(CTX *c, int r){
 
 static void process_prefix(long long k){
     CTX c;
-    init_ctx(&c, prefixes[k].si, stdout);
+    init_ctx(&c, starts[0][prefixes[k].si], 0, stdout);
     if(replay(&c, &prefixes[k])) dfs_split(&c, D+1);
     #pragma omp taskwait
     #pragma omp atomic
@@ -267,18 +350,28 @@ static void process_prefix(long long k){
 }
 #endif
 
-static void init_ctx(CTX*c, int si, FILE*out){
-    memset(c->nc, 0, sizeof(c->nc));
-    c->mask = 0; c->trn = 0; c->nodes=0; c->sols=0; c->out=out;
-    c->nc[0]=1; c->cols[0][0]=0; c->st[0][0]=starts[si];
+static void init_ctx(CTX*c, int s0, int s1, FILE*out){
+    memset(c, 0, sizeof(*c));
+    memset(c->pre, 0xFF, sizeof(c->pre));
+    c->out=out;
+    c->nc[0]=1; c->cols[0][0]=0;
     c->comp[0][0]=0; c->ncomp[0]=1;
-    c->mask = (u128)1 << CELL[starts[si]];
+    int ss[2] = {s0, s1};
+    for(int b=0;b<NB;b++){
+        c->st[b][0][0]=ss[b];
+        int cell = CELL[b][ss[b]];
+        c->mask[b] = (u128)1 << cell;
+        c->pre[b][cell] = 0;
+        if(g_holes){
+            for(int d=0;d<4;d++) c->covcnt[b][g_nbr[b][cell][d]]++;
+        }
+    }
 }
 
 static int replay(CTX*c, Prefix*p){
     for(int r=1;r<=D;r++){
         int pmin = c->cols[r-1][0];
-        if(!place_row(c, r, p->f[r], pmin + p->s[r] - 0 + 0)) return 0; // s stored rel pmin
+        if(!place_row(c, r, p->f[r], pmin + p->s[r])) return 0;
         if(!flood(c, r)) return 0;
         c->fs_f[r]=p->f[r]; c->fs_s[r]=p->s[r];
     }
@@ -289,7 +382,8 @@ static int replay(CTX*c, Prefix*p){
 typedef struct {
     volatile int run;
     volatile long long *done, *nodes, *sols;
-    long long npfx;
+    long long ntotal;
+    int dual;
     double t0;
 } CpuWatch;
 
@@ -304,13 +398,28 @@ static void *cpu_watch(void *arg){
         if(now - prev_t < 60.0) continue;
         long long d = *w->done, n = *w->nodes, s = *w->sols;
         double dt = now - prev_t;
-        double pfx_s = dt>0 ? (double)(d-prev_d)/dt : 0.0;
+        double rate = dt>0 ? (double)(d-prev_d)/dt : 0.0;
         double node_s = dt>0 ? (double)(n-prev_n)/dt : 0.0;
-        double eta = pfx_s>0.0 ? (double)(w->npfx-d)/pfx_s : -1.0;
-        fprintf(stderr,
-            "cpu %.0fs  pfx %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.1f pfx/s  %.2f Mnodes/s  ETA %.0fs\n",
-            now-w->t0, d, w->npfx, 100.0*(double)d/(double)w->npfx, s, n,
-            pfx_s, node_s/1e6, eta);
+        if(w->dual){
+            if(d >= 500 && rate > 0.0){
+                double eta = (double)(w->ntotal-d)/rate;
+                fprintf(stderr,
+                    "cpu %.0fs  roots %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.2f Mnodes/s  ETA %.0fs\n",
+                    now-w->t0, d, w->ntotal, 100.0*(double)d/(double)w->ntotal, s, n,
+                    node_s/1e6, eta);
+            } else {
+                fprintf(stderr,
+                    "cpu %.0fs  roots %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.2f Mnodes/s\n",
+                    now-w->t0, d, w->ntotal, 100.0*(double)d/(double)w->ntotal, s, n,
+                    node_s/1e6);
+            }
+        } else {
+            double eta = rate>0.0 ? (double)(w->ntotal-d)/rate : -1.0;
+            fprintf(stderr,
+                "cpu %.0fs  pfx %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.1f pfx/s  %.2f Mnodes/s  ETA %.0fs\n",
+                now-w->t0, d, w->ntotal, 100.0*(double)d/(double)w->ntotal, s, n,
+                rate, node_s/1e6, eta);
+        }
         fflush(stderr);
         prev_d = d; prev_n = n; prev_t = now;
     }
@@ -318,42 +427,160 @@ static void *cpu_watch(void *arg){
 }
 #endif
 
+static int is_int_token(const char *s){
+    if(!s || !*s) return 0;
+    if(*s=='-' || *s=='+') s++;
+    if(!*s) return 0;
+    for(; *s; s++) if(!isdigit((unsigned char)*s)) return 0;
+    return 1;
+}
+
 int main(int argc, char**argv){
-    FILE *f = fopen(argv[1],"r");
-    N = atoi(argv[2]);
-    if(argc>3) W = atoi(argv[3]);
-    if(argc>4) D = atoi(argv[4]);
-    if(fscanf(f,"%d %d %d",&nstates,&ncells,&nstarts)!=3) return 1;
-    STEP = malloc(sizeof(int)*4*nstates);
-    CELL = malloc(sizeof(int)*nstates);
-    starts = malloc(sizeof(int)*nstarts);
-    for(int i=0;i<4*nstates;i++) if(fscanf(f,"%d",&STEP[i])!=1) return 1;
-    for(int i=0;i<nstates;i++)   if(fscanf(f,"%d",&CELL[i])!=1) return 1;
-    for(int i=0;i<nstarts;i++)   if(fscanf(f,"%d",&starts[i])!=1) return 1;
-    fclose(f);
-    if(4*N+2 != ncells){ fprintf(stderr,"area mismatch\n"); return 1; }
-    FULL = (((u128)1)<<ncells)-1;
+    char *pos[16]; int np=0;
+    for(int i=1;i<argc;i++){
+        if(strcmp(argv[i],"--holes")==0) g_holes=1;
+        else if(np<16) pos[np++]=argv[i];
+    }
+    if(np<2){
+        fprintf(stderr,"usage: %s tablesA.txt N [W] [D] [lo] [hi] [tablesB.txt] [--holes]\n", argv[0]);
+        return 2;
+    }
+    const char *tablesB = NULL;
+    if(np>=3 && !is_int_token(pos[np-1])){
+        tablesB = pos[--np];
+        NB = 2;
+    }
+    N = atoi(pos[1]);
+    if(np>2) W = atoi(pos[2]);
+    if(np>3) D = atoi(pos[3]);
+    if(!load_tables(pos[0], 0)) return 1;
+    if(tablesB){
+        if(!load_tables(tablesB, 1)) return 1;
+        if(ncells[0] != ncells[1] || 4*N+2 != ncells[0]){
+            fprintf(stderr,"area mismatch\n"); return 1;
+        }
+        D = 0;
+    } else if(4*N+2 != ncells[0]){
+        fprintf(stderr,"area mismatch\n"); return 1;
+    }
     gen_footprints();
-    fprintf(stderr,"footprints(W=%d)=%d, states=%d, starts=%d, D=%d\n",W,FPn,nstates,nstarts,D);
-    int lo = (argc>5)? atoi(argv[5]) : 0;
-    int hi = (argc>6)? atoi(argv[6]) : nstarts;
+    int lo = (np>4)? atoi(pos[4]) : 0;
+    int hi = (np>5)? atoi(pos[5]) : nstarts[0];
+    if(lo<0) lo=0;
+    if(hi>nstarts[0]) hi=nstarts[0];
+    fprintf(stderr,"footprints(W=%d)=%d, NB=%d holes=%d, A states=%d starts=%d",
+            W,FPn,NB,g_holes,nstates[0],nstarts[0]);
+    if(NB==2) fprintf(stderr,", B states=%d starts=%d (inner uses ALL B states)", nstates[1], nstarts[1]);
+    fprintf(stderr,", D=%d lo=%d hi=%d\n", D, lo, hi);
+
     long long tnodes=0, tsols=0;
 
-    if(D == 0){
-        for(int si=lo; si<hi && si<nstarts; si++){
+    if(NB==2){
+#ifdef _OPENMP
+        g_cutoff = N - 5;
+        if(g_cutoff < 1) g_cutoff = 1;
+        long long nA = hi - lo;
+        long long nB = nstates[1];
+        long long ntotal = nA * nB;
+        fprintf(stderr,"dual: OpenMP threads=%d  task-split until row %d  root-pairs=%lld\n",
+                omp_get_max_threads(), g_cutoff, ntotal);
+        g_p2done = 0; g_p2nodes = 0; g_p2sols = 0;
+        CpuWatch watch = {1, &g_p2done, &g_p2nodes, &g_p2sols, ntotal, 1, omp_get_wtime()};
+        pthread_t wtid;
+        pthread_create(&wtid, NULL, cpu_watch, &watch);
+        if(g_cutoff <= 1){
+            #pragma omp parallel for schedule(dynamic,1)
+            for(long long k=0; k<ntotal; k++){
+                int siA = lo + (int)(k / nB);
+                int sB  = (int)(k % nB);
+                CTX c;
+                init_ctx(&c, starts[0][siA], sB, stdout);
+                dfs(&c, 1);
+                add_p2(c.nodes, c.sols);
+                #pragma omp atomic
+                g_p2done++;
+            }
+        } else {
+            #pragma omp parallel
+            {
+                #pragma omp for schedule(dynamic,1)
+                for(long long k=0; k<ntotal; k++){
+                    int siA = lo + (int)(k / nB);
+                    int sB  = (int)(k % nB);
+                    CTX c;
+                    init_ctx(&c, starts[0][siA], sB, stdout);
+                    dfs_split(&c, 1);
+                    #pragma omp taskwait
+                    #pragma omp atomic
+                    g_p2done++;
+                }
+            }
+        }
+        tnodes = g_p2nodes; tsols = g_p2sols;
+        watch.run = 0;
+        pthread_join(wtid, NULL);
+#else
+        for(int siA=lo; siA<hi; siA++){
+            for(int sB=0; sB<nstates[1]; sB++){
+                CTX c;
+                init_ctx(&c, starts[0][siA], sB, stdout);
+                dfs(&c, 1);
+                tnodes += c.nodes; tsols += c.sols;
+            }
+        }
+#endif
+    } else if(D == 0){
+#ifdef _OPENMP
+        g_cutoff = N - 5;
+        if(g_cutoff < 1) g_cutoff = 1;
+        long long ntotal = hi - lo;
+        fprintf(stderr,"single D=0: OpenMP threads=%d  task-split until row %d  starts=%lld\n",
+                omp_get_max_threads(), g_cutoff, ntotal);
+        g_p2done = 0; g_p2nodes = 0; g_p2sols = 0;
+        CpuWatch watch = {1, &g_p2done, &g_p2nodes, &g_p2sols, ntotal, 0, omp_get_wtime()};
+        pthread_t wtid;
+        pthread_create(&wtid, NULL, cpu_watch, &watch);
+        if(g_cutoff <= 1){
+            #pragma omp parallel for schedule(dynamic,1)
+            for(int si=lo; si<hi; si++){
+                CTX c;
+                init_ctx(&c, starts[0][si], 0, stdout);
+                dfs(&c, 1);
+                add_p2(c.nodes, c.sols);
+                #pragma omp atomic
+                g_p2done++;
+            }
+        } else {
+            #pragma omp parallel
+            {
+                #pragma omp for schedule(dynamic,1)
+                for(int si=lo; si<hi; si++){
+                    CTX c;
+                    init_ctx(&c, starts[0][si], 0, stdout);
+                    dfs_split(&c, 1);
+                    #pragma omp taskwait
+                    #pragma omp atomic
+                    g_p2done++;
+                }
+            }
+        }
+        tnodes = g_p2nodes; tsols = g_p2sols;
+        watch.run = 0;
+        pthread_join(wtid, NULL);
+#else
+        for(int si=lo; si<hi; si++){
             CTX *c = malloc(sizeof(CTX));
-            init_ctx(c, si, stdout);
-            // row 1: cap at col 0 must sit above a row-1 cell -> generic dfs covers it
+            init_ctx(c, starts[0][si], 0, stdout);
             dfs(c, 1);
             tnodes += c->nodes; tsols += c->sols;
             free(c);
         }
+#endif
     } else {
-        // phase 1: enumerate prefixes (rows 1..D)
         phase1 = 1;
-        for(int si=lo; si<hi && si<nstarts; si++){
+        for(int si=lo; si<hi; si++){
             CTX *c = malloc(sizeof(CTX));
-            init_ctx(c, si, NULL);
+            init_ctx(c, starts[0][si], 0, NULL);
             cur_si = si;
             dfs(c, 1);
             tnodes += c->nodes;
@@ -367,14 +594,14 @@ int main(int argc, char**argv){
         fprintf(stderr,"phase2: OpenMP threads=%d  task-split until row %d\n",
                 omp_get_max_threads(), g_cutoff);
         g_p2done = 0; g_p2nodes = 0; g_p2sols = 0;
-        CpuWatch watch = {1, &g_p2done, &g_p2nodes, &g_p2sols, npfx, omp_get_wtime()};
+        CpuWatch watch = {1, &g_p2done, &g_p2nodes, &g_p2sols, npfx, 0, omp_get_wtime()};
         pthread_t wtid;
         pthread_create(&wtid, NULL, cpu_watch, &watch);
         if(g_cutoff <= D+1){
             #pragma omp parallel for schedule(dynamic,1) reduction(+:tnodes,tsols)
             for(long long k=0; k<npfx; k++){
                 CTX c;
-                init_ctx(&c, prefixes[k].si, stdout);
+                init_ctx(&c, starts[0][prefixes[k].si], 0, stdout);
                 if(replay(&c, &prefixes[k])) dfs(&c, D+1);
                 tnodes += c.nodes; tsols += c.sols;
                 #pragma omp atomic
@@ -397,7 +624,7 @@ int main(int argc, char**argv){
 #else
         for(long long k=0; k<npfx; k++){
             CTX *c = malloc(sizeof(CTX));
-            init_ctx(c, prefixes[k].si, stdout);
+            init_ctx(c, starts[0][prefixes[k].si], 0, stdout);
             if(replay(c, &prefixes[k])) dfs(c, D+1);
             tnodes += c->nodes; tsols += c->sols;
             free(c);
