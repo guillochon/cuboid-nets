@@ -204,9 +204,9 @@ static HD void e_search(ECtx*c, int rstart, int rstop, int si,
     }
 }
 
-// host-only helpers
-#ifndef __CUDA_ARCH__
-static int eng_gen_footprints(int W, int8_t*FPc, int8_t*FPspan, int maxfp){
+// Host helper (also compiled by nvcc host pass). Keep it HD so the CUDA
+// preprocessor does not drop the definition under __CUDA_ARCH__.
+static HD int eng_gen_footprints(int W, int8_t*FPc, int8_t*FPspan, int maxfp){
     int n=0;
     for(int c1=1;c1<=W;c1++)for(int c2=c1+1;c2<=W;c2++)for(int c3=c2+1;c3<=W;c3++){
         int m=(1<<0)|(1<<(c1&3))|(1<<(c2&3))|(1<<(c3&3));
@@ -218,5 +218,4 @@ static int eng_gen_footprints(int W, int8_t*FPc, int8_t*FPspan, int maxfp){
     }
     return n;
 }
-#endif
 #endif // SP_ENGINE_H
