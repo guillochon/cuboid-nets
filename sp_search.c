@@ -389,39 +389,41 @@ typedef struct {
 
 static void *cpu_watch(void *arg){
     CpuWatch *w = (CpuWatch*)arg;
-    long long prev_d = 0, prev_n = 0;
-    double prev_t = w->t0;
+    double last_print = w->t0;
     while(w->run){
         sleep(1);
         if(!w->run) break;
         double now = omp_get_wtime();
-        if(now - prev_t < 60.0) continue;
+        if(now - last_print < 60.0) continue;
+        last_print = now;
         long long d = *w->done, n = *w->nodes, s = *w->sols;
-        double dt = now - prev_t;
-        double rate = dt>0 ? (double)(d-prev_d)/dt : 0.0;
-        double node_s = dt>0 ? (double)(n-prev_n)/dt : 0.0;
+        double elapsed = now - w->t0;
+        if(elapsed <= 0.0) elapsed = 1e-9;
+        double unit_s = (double)d / elapsed;
+        double node_s = (double)n / elapsed;
+        double pct = w->ntotal ? 100.0*(double)d/(double)w->ntotal : 0.0;
         if(w->dual){
-            if(d >= 500 && rate > 0.0){
-                double eta = (double)(w->ntotal-d)/rate;
+            if(d > 0){
                 fprintf(stderr,
                     "cpu %.0fs  roots %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.2f Mnodes/s  ETA %.0fs\n",
-                    now-w->t0, d, w->ntotal, 100.0*(double)d/(double)w->ntotal, s, n,
-                    node_s/1e6, eta);
+                    elapsed, d, w->ntotal, pct, s, n, node_s/1e6,
+                    (double)(w->ntotal-d)/unit_s);
             } else {
                 fprintf(stderr,
                     "cpu %.0fs  roots %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.2f Mnodes/s\n",
-                    now-w->t0, d, w->ntotal, 100.0*(double)d/(double)w->ntotal, s, n,
-                    node_s/1e6);
+                    elapsed, d, w->ntotal, pct, s, n, node_s/1e6);
             }
-        } else {
-            double eta = rate>0.0 ? (double)(w->ntotal-d)/rate : -1.0;
+        } else if(d > 0){
             fprintf(stderr,
                 "cpu %.0fs  pfx %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.1f pfx/s  %.2f Mnodes/s  ETA %.0fs\n",
-                now-w->t0, d, w->ntotal, 100.0*(double)d/(double)w->ntotal, s, n,
-                rate, node_s/1e6, eta);
+                elapsed, d, w->ntotal, pct, s, n, unit_s, node_s/1e6,
+                (double)(w->ntotal-d)/unit_s);
+        } else {
+            fprintf(stderr,
+                "cpu %.0fs  pfx %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.1f pfx/s  %.2f Mnodes/s\n",
+                elapsed, d, w->ntotal, pct, s, n, unit_s, node_s/1e6);
         }
         fflush(stderr);
-        prev_d = d; prev_n = n; prev_t = now;
     }
     return NULL;
 }
