@@ -21,7 +21,7 @@ sp_host_test: sp_host_test.c sp_engine.h
 
 gpu: sp_gpu
 sp_gpu: sp_gpu.cu sp_engine.h
-	nvcc -O3 -arch=native -o sp_gpu sp_gpu.cu
+	nvcc -O3 -arch=native -Xptxas=-O3 -o sp_gpu sp_gpu.cu
 
 clean:
 	rm -f search sp_search sp_host_test sp_gpu

@@ -22,7 +22,14 @@
 #define DOWN  2
 #define UP    3
 #define MAXR   32
+#define TRCAP  128
 #define ENG_UNRES -1
+
+#ifdef __CUDA_ARCH__
+#define TBL(p,i) __ldg(&(p)[i])
+#else
+#define TBL(p,i) ((p)[i])
+#endif
 
 typedef struct { uint64_t lo, hi; } Mask;
 static HD int  mtest(Mask m, int b){ return b<64 ? (int)((m.lo>>b)&1) : (int)((m.hi>>(b-64))&1); }
@@ -47,36 +54,46 @@ typedef struct {
     int8_t ncmp[MAXR];
     int8_t fs_f[MAXR], fs_s[MAXR];   // fs_s stored relative to prev-row min col
     Mask mask;
-    uint16_t tr[256];
+    uint16_t tr[TRCAP];
     int trn;
     long long nodes;
 } ECtx;
 
 static HD int e_idxof(ECtx*c, int r, int col){
-    if(r<0 || r>c->N+1) return -1;
-    for(int i=0;i<c->nc[r];i++) if(c->cols[r][i]==col) return i;
+    if((unsigned)r > (unsigned)(c->N+1)) return -1;
+    int n=c->nc[r];
+    if(n==4){
+        if(c->cols[r][0]==col) return 0;
+        if(c->cols[r][1]==col) return 1;
+        if(c->cols[r][2]==col) return 2;
+        if(c->cols[r][3]==col) return 3;
+        return -1;
+    }
+    for(int i=0;i<n;i++) if(c->cols[r][i]==col) return i;
     return -1;
 }
 
 static HD int e_flood(ECtx*c, int r0){
-    uint16_t q[256]; int qn=0;
+    uint16_t q[TRCAP]; int qn=0;
     for(int i=0;i<c->nc[r0];i++) q[qn++] = (uint16_t)((r0<<2)|i);
     while(qn){
         uint16_t v=q[--qn]; int r=v>>2, i=v&3;
         if(c->st[r][i]!=ENG_UNRES) continue;
         int col=c->cols[r][i], s=-1, j;
-        if((j=e_idxof(c,r-1,col))>=0 && c->st[r-1][j]>=0)      s=c->STEP[4*c->st[r-1][j]+DOWN];
-        else if((j=e_idxof(c,r+1,col))>=0 && c->st[r+1][j]>=0) s=c->STEP[4*c->st[r+1][j]+UP];
-        else if((j=e_idxof(c,r,col-1))>=0 && c->st[r][j]>=0)   s=c->STEP[4*c->st[r][j]+RIGHT];
-        else if((j=e_idxof(c,r,col+1))>=0 && c->st[r][j]>=0)   s=c->STEP[4*c->st[r][j]+LEFT];
+        if((j=e_idxof(c,r-1,col))>=0 && c->st[r-1][j]>=0)      s=TBL(c->STEP,4*c->st[r-1][j]+DOWN);
+        else if((j=e_idxof(c,r+1,col))>=0 && c->st[r+1][j]>=0) s=TBL(c->STEP,4*c->st[r+1][j]+UP);
+        else if((j=e_idxof(c,r,col-1))>=0 && c->st[r][j]>=0)   s=TBL(c->STEP,4*c->st[r][j]+RIGHT);
+        else if((j=e_idxof(c,r,col+1))>=0 && c->st[r][j]>=0)   s=TBL(c->STEP,4*c->st[r][j]+LEFT);
         if(s<0) continue;
-        if((j=e_idxof(c,r-1,col))>=0 && c->st[r-1][j]>=0 && c->STEP[4*s+UP]   !=c->st[r-1][j]) return 0;
-        if((j=e_idxof(c,r+1,col))>=0 && c->st[r+1][j]>=0 && c->STEP[4*s+DOWN] !=c->st[r+1][j]) return 0;
-        if((j=e_idxof(c,r,col-1))>=0 && c->st[r][j]>=0   && c->STEP[4*s+LEFT] !=c->st[r][j])   return 0;
-        if((j=e_idxof(c,r,col+1))>=0 && c->st[r][j]>=0   && c->STEP[4*s+RIGHT]!=c->st[r][j])   return 0;
-        int b = c->CELL[s];
+        if((j=e_idxof(c,r-1,col))>=0 && c->st[r-1][j]>=0 && TBL(c->STEP,4*s+UP)   !=c->st[r-1][j]) return 0;
+        if((j=e_idxof(c,r+1,col))>=0 && c->st[r+1][j]>=0 && TBL(c->STEP,4*s+DOWN) !=c->st[r+1][j]) return 0;
+        if((j=e_idxof(c,r,col-1))>=0 && c->st[r][j]>=0   && TBL(c->STEP,4*s+LEFT) !=c->st[r][j])   return 0;
+        if((j=e_idxof(c,r,col+1))>=0 && c->st[r][j]>=0   && TBL(c->STEP,4*s+RIGHT)!=c->st[r][j])   return 0;
+        int b = TBL(c->CELL,s);
         if(mtest(c->mask,b)) return 0;
+        if(c->trn>=TRCAP) return 0;
         c->st[r][i]=(int16_t)s; mset(&c->mask,b); c->tr[c->trn++]=v;
+        if(qn>=TRCAP-4) return 0;
         if((j=e_idxof(c,r-1,col))>=0 && c->st[r-1][j]==ENG_UNRES) q[qn++]=(uint16_t)(((r-1)<<2)|j);
         if((j=e_idxof(c,r+1,col))>=0 && c->st[r+1][j]==ENG_UNRES) q[qn++]=(uint16_t)(((r+1)<<2)|j);
         if((j=e_idxof(c,r,col-1))>=0 && c->st[r][j]==ENG_UNRES)   q[qn++]=(uint16_t)((r<<2)|j);
@@ -89,7 +106,7 @@ static HD void e_unwind(ECtx*c, int mark){
     while(c->trn > mark){
         uint16_t v=c->tr[--c->trn];
         int r=v>>2, i=v&3;
-        mclr(&c->mask, c->CELL[c->st[r][i]]);
+        mclr(&c->mask, TBL(c->CELL,c->st[r][i]));
         c->st[r][i]=ENG_UNRES;
     }
 }
@@ -128,7 +145,7 @@ static HD void e_init(ECtx*c, int start_state){
     c->mask.lo=0; c->mask.hi=0; c->trn=0; c->nodes=0;
     c->nc[0]=1; c->cols[0][0]=0; c->st[0][0]=(int16_t)start_state;
     c->comp[0][0]=0; c->ncmp[0]=1;
-    mset(&c->mask, c->CELL[start_state]);
+    mset(&c->mask, TBL(c->CELL,start_state));
 }
 
 static HD int e_replay(ECtx*c, const Rec*p, int Dp){
@@ -156,8 +173,8 @@ static HD void e_search(ECtx*c, int rstart, int rstop, int si,
             if(rstop == c->N+1){
                 if(c->ncmp[c->N]==1){
                     for(int j=0;j<4;j++){
-                        int s2=c->STEP[4*c->st[c->N][j]+DOWN];
-                        int b=c->CELL[s2];
+                        int s2=TBL(c->STEP,4*c->st[c->N][j]+DOWN);
+                        int b=TBL(c->CELL,s2);
                         if(mtest(c->mask,b)) continue;
                         if(!meqfull(c->mask,b,c->FULLM)) continue;
                         unsigned long long idx = REC_IDX(outn);

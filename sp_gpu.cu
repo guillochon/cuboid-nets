@@ -54,13 +54,13 @@ static void print_gpu_progress(double elapsed, unsigned long long done, unsigned
     *prev_t = elapsed;
 }
 
-__global__ void phase2_kernel(const int*STEP, const int*CELL,
-                              const int8_t*FPc, const int8_t*FPspan,
+__global__ void phase2_kernel(const int* __restrict__ STEP, const int* __restrict__ CELL,
+                              const int8_t* __restrict__ FPc, const int8_t* __restrict__ FPspan,
                               int FPn, int W, int N, Mask FULLM,
                               const int*starts,
                               const Rec*pfx, unsigned long long npfx, int D,
                               Rec*sols, unsigned long long*nsol, unsigned long long solcap,
-                              unsigned long long*next, unsigned long long*gnodes)
+                              unsigned long long*next, unsigned long long*gnodes, int rstop)
 {
     ECtx c;
     c.STEP=STEP; c.CELL=CELL; c.FPc=FPc; c.FPspan=FPspan;
@@ -70,7 +70,7 @@ __global__ void phase2_kernel(const int*STEP, const int*CELL,
         if(k >= npfx) break;
         e_init(&c, starts[pfx[k].si]);
         if(e_replay(&c, &pfx[k], D))
-            e_search(&c, D+1, N+1, pfx[k].si, sols, nsol, solcap);
+            e_search(&c, D+1, rstop, pfx[k].si, sols, nsol, solcap);
         atomicAdd(gnodes, (unsigned long long)c.nodes);
     }
 }
@@ -146,6 +146,9 @@ int main(int argc,char**argv){
 
     // ---- launch: persistent threads, work-stealing ----
     cudaDeviceProp prop; CUDA_CHECK(cudaGetDeviceProperties(&prop,0));
+    CUDA_CHECK(cudaFuncSetCacheConfig(phase2_kernel, cudaFuncCachePreferL1));
+    CUDA_CHECK(cudaFuncSetAttribute(phase2_kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 0));
     int threads=128, blocks=prop.multiProcessorCount*8;
     fprintf(stderr,"launching %d blocks x %d threads on %s\n",blocks,threads,prop.name);
     cudaStream_t exec, poll;
@@ -158,7 +161,7 @@ int main(int argc,char**argv){
     cudaEvent_t done;
     CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
     phase2_kernel<<<blocks,threads,0,exec>>>(dSTEP,dCELL,dFPc,dFPspan,FPn,W,N,FULLM,
-                                      dstarts,dpfx,pn,D,dsols,dnsol,solcap,dnext,dgnodes);
+                      dstarts,dpfx,pn,D,dsols,dnsol,solcap,dnext,dgnodes,N+1);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(done, exec));
 
