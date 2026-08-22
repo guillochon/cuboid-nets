@@ -17,10 +17,42 @@
 // environment - expect at most minor compile fixes, not logic changes.
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <unistd.h>
 #include "sp_engine.h"
 
 #define CUDA_CHECK(x) do{ cudaError_t e=(x); if(e!=cudaSuccess){ \
     fprintf(stderr,"CUDA error %s at %s:%d\n",cudaGetErrorString(e),__FILE__,__LINE__); exit(1);} }while(0)
+
+static double wall_now(void){
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void print_gpu_progress(double elapsed, unsigned long long done, unsigned long long total,
+                               unsigned long long sn, unsigned long long gnodes,
+                               unsigned long long *prev_done, unsigned long long *prev_nodes, double *prev_t)
+{
+    double dt = elapsed - *prev_t;
+    double pfx_s = (dt > 0.0) ? (double)(done - *prev_done) / dt : 0.0;
+    double node_s = (dt > 0.0) ? (double)(gnodes - *prev_nodes) / dt : 0.0;
+    double pct = total ? 100.0 * (double)done / (double)total : 0.0;
+    if(dt > 0.0 && pfx_s > 0.0 && done < total){
+        double eta = (double)(total - done) / pfx_s;
+        fprintf(stderr,
+            "gpu %.0fs  pfx %llu/%llu (%.2f%%)  rawsols=%llu  gnodes=%llu  %.1f pfx/s  %.2f Mnodes/s  ETA %.0fs\n",
+            elapsed, done, total, pct, sn, gnodes, pfx_s, node_s/1e6, eta);
+    } else {
+        fprintf(stderr,
+            "gpu %.0fs  pfx %llu/%llu (%.2f%%)  rawsols=%llu  gnodes=%llu\n",
+            elapsed, done, total, pct, sn, gnodes);
+    }
+    fflush(stderr);
+    *prev_done = done;
+    *prev_nodes = gnodes;
+    *prev_t = elapsed;
+}
 
 __global__ void phase2_kernel(const int*STEP, const int*CELL,
                               const int8_t*FPc, const int8_t*FPspan,
@@ -33,16 +65,14 @@ __global__ void phase2_kernel(const int*STEP, const int*CELL,
     ECtx c;
     c.STEP=STEP; c.CELL=CELL; c.FPc=FPc; c.FPspan=FPspan;
     c.FPn=FPn; c.W=W; c.N=N; c.FULLM=FULLM;
-    long long nodes=0;
     for(;;){
         unsigned long long k = atomicAdd(next, 1ULL);
         if(k >= npfx) break;
         e_init(&c, starts[pfx[k].si]);
         if(e_replay(&c, &pfx[k], D))
             e_search(&c, D+1, N+1, pfx[k].si, sols, nsol, solcap);
-        nodes += c.nodes;
+        atomicAdd(gnodes, (unsigned long long)c.nodes);
     }
-    atomicAdd(gnodes, (unsigned long long)nodes);
 }
 
 static int *STEP,*CELL,*starts, nstates,ncells,nstarts, N, W=7, D=6;
@@ -118,10 +148,47 @@ int main(int argc,char**argv){
     cudaDeviceProp prop; CUDA_CHECK(cudaGetDeviceProperties(&prop,0));
     int threads=128, blocks=prop.multiProcessorCount*8;
     fprintf(stderr,"launching %d blocks x %d threads on %s\n",blocks,threads,prop.name);
-    phase2_kernel<<<blocks,threads>>>(dSTEP,dCELL,dFPc,dFPspan,FPn,W,N,FULLM,
+    cudaStream_t exec, poll;
+    CUDA_CHECK(cudaStreamCreate(&exec));
+    CUDA_CHECK(cudaStreamCreate(&poll));
+    unsigned long long *hclaimed, *hsn, *hgnodes;
+    CUDA_CHECK(cudaHostAlloc(&hclaimed, 8, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&hsn, 8, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&hgnodes, 8, cudaHostAllocDefault));
+    cudaEvent_t done;
+    CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+    phase2_kernel<<<blocks,threads,0,exec>>>(dSTEP,dCELL,dFPc,dFPspan,FPn,W,N,FULLM,
                                       dstarts,dpfx,pn,D,dsols,dnsol,solcap,dnext,dgnodes);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaEventRecord(done, exec));
+
+    unsigned long long prev_done=0, prev_nodes=0;
+    double t0 = wall_now(), prev_t = t0, last_print = -1e9;
+    cudaError_t qst;
+    while((qst = cudaEventQuery(done)) == cudaErrorNotReady){
+        double now = wall_now();
+        if(now - last_print >= 60.0){
+            CUDA_CHECK(cudaMemcpyAsync(hclaimed,dnext,8,cudaMemcpyDeviceToHost,poll));
+            CUDA_CHECK(cudaMemcpyAsync(hsn,dnsol,8,cudaMemcpyDeviceToHost,poll));
+            CUDA_CHECK(cudaMemcpyAsync(hgnodes,dgnodes,8,cudaMemcpyDeviceToHost,poll));
+            CUDA_CHECK(cudaStreamSynchronize(poll));
+            unsigned long long inflight = (unsigned long long)blocks * threads;
+            unsigned long long done_pfx = *hclaimed >= pn + inflight ? pn :
+                (*hclaimed > inflight ? *hclaimed - inflight : 0);
+            if(done_pfx > pn) done_pfx = pn;
+            print_gpu_progress(now - t0, done_pfx, pn, *hsn, *hgnodes, &prev_done, &prev_nodes, &prev_t);
+            last_print = now;
+        }
+        sleep(1);
+    }
+    if(qst != cudaSuccess) CUDA_CHECK(qst);
+    CUDA_CHECK(cudaStreamSynchronize(exec));
+    CUDA_CHECK(cudaEventDestroy(done));
+    CUDA_CHECK(cudaStreamDestroy(exec));
+    CUDA_CHECK(cudaStreamDestroy(poll));
+    CUDA_CHECK(cudaFreeHost(hclaimed));
+    CUDA_CHECK(cudaFreeHost(hsn));
+    CUDA_CHECK(cudaFreeHost(hgnodes));
 
     // ---- download & print ----
     unsigned long long sn=0, gnodes=0;
