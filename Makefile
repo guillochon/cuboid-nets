@@ -13,7 +13,7 @@ cpu: search sp_search
 search: search.c
 	$(CC) $(CFLAGS) -o search search.c
 sp_search: sp_search.c
-	$(CC) $(CFLAGS) -fopenmp -o sp_search sp_search.c
+	$(CC) $(CFLAGS) -fopenmp -pthread -o sp_search sp_search.c
 
 test: sp_host_test
 sp_host_test: sp_host_test.c sp_engine.h

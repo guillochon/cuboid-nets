@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <pthread.h>
+#include <unistd.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -221,6 +223,39 @@ static int replay(CTX*c, Prefix*p){
     return 1;
 }
 
+#ifdef _OPENMP
+typedef struct {
+    volatile int run;
+    volatile long long *done, *nodes, *sols;
+    long long npfx;
+    double t0;
+} CpuWatch;
+
+static void *cpu_watch(void *arg){
+    CpuWatch *w = (CpuWatch*)arg;
+    long long prev_d = 0, prev_n = 0;
+    double prev_t = w->t0;
+    while(w->run){
+        sleep(1);
+        if(!w->run) break;
+        double now = omp_get_wtime();
+        if(now - prev_t < 60.0) continue;
+        long long d = *w->done, n = *w->nodes, s = *w->sols;
+        double dt = now - prev_t;
+        double pfx_s = dt>0 ? (double)(d-prev_d)/dt : 0.0;
+        double node_s = dt>0 ? (double)(n-prev_n)/dt : 0.0;
+        double eta = pfx_s>0.0 ? (double)(w->npfx-d)/pfx_s : -1.0;
+        fprintf(stderr,
+            "cpu %.0fs  pfx %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.1f pfx/s  %.2f Mnodes/s  ETA %.0fs\n",
+            now-w->t0, d, w->npfx, 100.0*(double)d/(double)w->npfx, s, n,
+            pfx_s, node_s/1e6, eta);
+        fflush(stderr);
+        prev_d = d; prev_n = n; prev_t = now;
+    }
+    return NULL;
+}
+#endif
+
 int main(int argc, char**argv){
     FILE *f = fopen(argv[1],"r");
     N = atoi(argv[2]);
@@ -264,6 +299,13 @@ int main(int argc, char**argv){
         }
         phase1 = 0;
         fprintf(stderr,"phase1: %lld prefixes\n", npfx);
+#ifdef _OPENMP
+        fprintf(stderr,"phase2: OpenMP threads=%d\n", omp_get_max_threads());
+        volatile long long p2done = 0, p2nodes = 0, p2sols = 0;
+        CpuWatch watch = {1, &p2done, &p2nodes, &p2sols, npfx, omp_get_wtime()};
+        pthread_t wtid;
+        pthread_create(&wtid, NULL, cpu_watch, &watch);
+#endif
         // phase 2: complete each prefix
         #pragma omp parallel for schedule(dynamic,64) reduction(+:tnodes,tsols)
         for(long long k=0; k<npfx; k++){
@@ -271,8 +313,20 @@ int main(int argc, char**argv){
             init_ctx(c, prefixes[k].si, stdout);
             if(replay(c, &prefixes[k])) dfs(c, D+1);
             tnodes += c->nodes; tsols += c->sols;
+#ifdef _OPENMP
+            #pragma omp atomic
+            p2done++;
+            #pragma omp atomic
+            p2nodes += c->nodes;
+            #pragma omp atomic
+            p2sols += c->sols;
+#endif
             free(c);
         }
+#ifdef _OPENMP
+        watch.run = 0;
+        pthread_join(wtid, NULL);
+#endif
     }
     fprintf(stderr,"nodes=%lld rawsols=%lld\n", tnodes, tsols);
     return 0;
