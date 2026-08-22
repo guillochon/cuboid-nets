@@ -160,7 +160,11 @@ static int place_row(CTX*c, int r, int f, int s){
     return 1;
 }
 
+typedef struct { int si; int8_t f[16], s[16]; } Prefix;
+
 static void dfs(CTX*c, int r);
+static void init_ctx(CTX*c, int si, FILE*out);
+static int replay(CTX*c, Prefix*p);
 
 static void finish(CTX*c){
     // bottom cap: below any of the 4 columns of row N
@@ -174,10 +178,13 @@ static void finish(CTX*c){
 }
 
 // prefix recording for two-phase mode
-typedef struct { int si; int8_t f[16], s[16]; } Prefix;
 static Prefix *prefixes = NULL;
 static long long npfx = 0, cappfx = 0;
 static int phase1 = 0, cur_si = 0;
+static int g_cutoff = 0;
+#ifdef _OPENMP
+static volatile long long g_p2done, g_p2nodes, g_p2sols;
+#endif
 
 static void dfs(CTX*c, int r){
     if(phase1 && r == D+1){
@@ -204,6 +211,61 @@ static void dfs(CTX*c, int r){
         }
     }
 }
+
+#ifdef _OPENMP
+static void add_p2(long long nodes, long long sols){
+    #pragma omp atomic
+    g_p2nodes += nodes;
+    #pragma omp atomic
+    g_p2sols += sols;
+}
+
+// Split fat trees: spawn a task per child until g_cutoff, then serial DFS.
+// Sibling tasks can be stolen so 16 cores are not stuck in one 19-row search.
+static void dfs_split(CTX *c, int r){
+    if(r > N){
+        if(c->ncomp[N]==1) finish(c);
+        add_p2(c->nodes, c->sols);
+        return;
+    }
+    if(r >= g_cutoff){
+        dfs(c, r);
+        add_p2(c->nodes, c->sols);
+        return;
+    }
+    int pmin = c->cols[r-1][0], pmax = c->cols[r-1][c->nc[r-1]-1];
+    for(int f=0; f<FPn; f++){
+        for(int s = pmin - FPspan[f]; s <= pmax; s++){
+            if(!place_row(c, r, f, s)) continue;
+            int mark = c->trn;
+            if(flood(c, r)){
+                c->fs_f[r]=(int8_t)f; c->fs_s[r]=(int8_t)(s - pmin);
+                CTX snap = *c;
+                snap.nodes = 0;
+                snap.sols = 0;
+                int nr = r+1;
+                unwind(c, mark);
+                c->nc[r]=0;
+                add_p2(1, 0);
+                #pragma omp task firstprivate(snap, nr) untied
+                dfs_split(&snap, nr);
+                continue;
+            }
+            unwind(c, mark);
+            c->nc[r]=0;
+        }
+    }
+}
+
+static void process_prefix(long long k){
+    CTX c;
+    init_ctx(&c, prefixes[k].si, stdout);
+    if(replay(&c, &prefixes[k])) dfs_split(&c, D+1);
+    #pragma omp taskwait
+    #pragma omp atomic
+    g_p2done++;
+}
+#endif
 
 static void init_ctx(CTX*c, int si, FILE*out){
     memset(c->nc, 0, sizeof(c->nc));
@@ -300,32 +362,46 @@ int main(int argc, char**argv){
         phase1 = 0;
         fprintf(stderr,"phase1: %lld prefixes\n", npfx);
 #ifdef _OPENMP
-        fprintf(stderr,"phase2: OpenMP threads=%d\n", omp_get_max_threads());
-        volatile long long p2done = 0, p2nodes = 0, p2sols = 0;
-        CpuWatch watch = {1, &p2done, &p2nodes, &p2sols, npfx, omp_get_wtime()};
+        g_cutoff = N - 5;
+        if(g_cutoff < D+1) g_cutoff = D+1;
+        fprintf(stderr,"phase2: OpenMP threads=%d  task-split until row %d\n",
+                omp_get_max_threads(), g_cutoff);
+        g_p2done = 0; g_p2nodes = 0; g_p2sols = 0;
+        CpuWatch watch = {1, &g_p2done, &g_p2nodes, &g_p2sols, npfx, omp_get_wtime()};
         pthread_t wtid;
         pthread_create(&wtid, NULL, cpu_watch, &watch);
-#endif
-        // phase 2: complete each prefix
-        #pragma omp parallel for schedule(dynamic,64) reduction(+:tnodes,tsols)
+        if(g_cutoff <= D+1){
+            #pragma omp parallel for schedule(dynamic,1) reduction(+:tnodes,tsols)
+            for(long long k=0; k<npfx; k++){
+                CTX c;
+                init_ctx(&c, prefixes[k].si, stdout);
+                if(replay(&c, &prefixes[k])) dfs(&c, D+1);
+                tnodes += c.nodes; tsols += c.sols;
+                #pragma omp atomic
+                g_p2done++;
+                add_p2(c.nodes, c.sols);
+            }
+        } else {
+            #pragma omp parallel
+            {
+                #pragma omp single
+                #pragma omp taskloop grainsize(32)
+                for(long long k=0; k<npfx; k++)
+                    process_prefix(k);
+            }
+            tnodes += g_p2nodes;
+            tsols += g_p2sols;
+        }
+        watch.run = 0;
+        pthread_join(wtid, NULL);
+#else
         for(long long k=0; k<npfx; k++){
             CTX *c = malloc(sizeof(CTX));
             init_ctx(c, prefixes[k].si, stdout);
             if(replay(c, &prefixes[k])) dfs(c, D+1);
             tnodes += c->nodes; tsols += c->sols;
-#ifdef _OPENMP
-            #pragma omp atomic
-            p2done++;
-            #pragma omp atomic
-            p2nodes += c->nodes;
-            #pragma omp atomic
-            p2sols += c->sols;
-#endif
             free(c);
         }
-#ifdef _OPENMP
-        watch.run = 0;
-        pthread_join(wtid, NULL);
 #endif
     }
     fprintf(stderr,"nodes=%lld rawsols=%lld\n", tnodes, tsols);
