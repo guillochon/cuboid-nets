@@ -1,0 +1,17 @@
+# Build artifacts
+search
+sp_search
+sp_host_test
+sp_gpu
+*.o
+*.exe
+*.obj
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Env / secrets
+.env
+.env.*
