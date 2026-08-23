@@ -5,6 +5,7 @@
 //   W = max footprint span (default 7), D = frontier depth (0 = plain DFS)
 //   lo,hi = slice of box-A start states.
 //   tablesB: dual-target mode (fold onto A and B together). D is ignored (run as 0).
+//            One A-tree per A-start; all B states ride along and drop out when they fail.
 //   --holes: dead-region pruning (default off).
 // Solutions printed one per line as "r c r c ..." cell pairs.
 #include <stdio.h>
@@ -246,9 +247,145 @@ static int place_row(CTX*c, int r, int f, int s){
 
 typedef struct { int si; int8_t f[16], s[16]; } Prefix;
 
+typedef struct {
+    int st[MAXR][4];
+    u128 mask;
+    int8_t covcnt[MAXCELLS];
+    int16_t pre[MAXCELLS];
+} BCTX;
+
 static void dfs(CTX*c, int r);
+static void dfs_dual(CTX*c, int r, BCTX *bs, int nlive);
 static void init_ctx(CTX*c, int s0, int s1, FILE*out);
 static int replay(CTX*c, Prefix*p);
+
+static void init_B(BCTX *b, int sB){
+    memset(b, 0, sizeof(*b));
+    memset(b->st, 0xFF, sizeof(b->st));
+    memset(b->pre, 0xFF, sizeof(b->pre));
+    b->st[0][0] = sB;
+    int cell = CELL[1][sB];
+    b->mask = (u128)1 << cell;
+    b->pre[cell] = 0;
+    if(g_holes){
+        for(int d=0;d<4;d++) b->covcnt[g_nbr[1][cell][d]]++;
+    }
+}
+
+static int b_hole_escape(CTX*c, BCTX*b, int h, int crow){
+    for(int d=0;d<4;d++){
+        int ycell = g_nbr[1][h][d];
+        int pr = b->pre[ycell];
+        if(pr < 0) continue;
+        int rr = pr>>2, ii = pr&3;
+        int cc = c->cols[rr][ii];
+        int s = b->st[rr][ii];
+        int pd = -1;
+        for(int k=0;k<4;k++){
+            if(CELL[1][STEP[1][4*s+k]] == h){ pd = k; break; }
+        }
+        if(pd < 0) continue;
+        int xr = rr, xc = cc;
+        if(pd==RIGHT) xc++;
+        else if(pd==LEFT) xc--;
+        else if(pd==DOWN) xr++;
+        else xr--;
+        if(xr < 0) continue;
+        int j = idxof(c, xr, xc);
+        if(j >= 0){
+            if(b->st[xr][j] == UNRES) return 1;
+        } else {
+            if(xr > crow) return 1;
+            if(xr == N+1) return 1;
+        }
+    }
+    return 0;
+}
+
+static int b_after_cover(CTX*c, BCTX*b, int cell, int crow){
+    if(!g_holes) return 1;
+    for(int d=0;d<4;d++) b->covcnt[g_nbr[1][cell][d]]++;
+    for(int d=0;d<4;d++){
+        int h = g_nbr[1][cell][d];
+        if(b->covcnt[h]==4 && !(b->mask & ((u128)1<<h))){
+            if(!b_hole_escape(c, b, h, crow)) return 0;
+        }
+    }
+    return 1;
+}
+
+static void b_unwind(BCTX*b, CTX*c, int mark){
+    for(int t=c->trn; t>mark; ){
+        uint16_t v = c->tr[--t];
+        int r=v>>2, i=v&3;
+        if(b->st[r][i] == UNRES) continue;
+        int cell = CELL[1][b->st[r][i]];
+        if(g_holes){
+            for(int d=0;d<4;d++) b->covcnt[g_nbr[1][cell][d]]--;
+            b->pre[cell] = -1;
+        } else {
+            b->pre[cell] = -1;
+        }
+        b->mask &= ~((u128)1 << cell);
+        b->st[r][i] = UNRES;
+    }
+}
+
+static int apply_B(BCTX*b, CTX*c, int mark, int crow){
+    for(int t=mark; t<c->trn; t++){
+        uint16_t v = c->tr[t];
+        int r=v>>2, i=v&3, col=c->cols[r][i];
+        int j, have=0, nr=0, ni=0, dir=0;
+        /* Parent from B cells already applied (trail order), not A's final
+           flood state — a later A-neighbor would be an unseen parent here. */
+        if((j=idxof(c,r-1,col))>=0 && b->st[r-1][j]>=0){ have=1; nr=r-1; ni=j; dir=DOWN; }
+        else if((j=idxof(c,r+1,col))>=0 && b->st[r+1][j]>=0){ have=1; nr=r+1; ni=j; dir=UP; }
+        else if((j=idxof(c,r,col-1))>=0 && b->st[r][j]>=0){ have=1; nr=r; ni=j; dir=RIGHT; }
+        else if((j=idxof(c,r,col+1))>=0 && b->st[r][j]>=0){ have=1; nr=r; ni=j; dir=LEFT; }
+        if(!have){ b_unwind(b,c,mark); return 0; }
+        int s = STEP[1][4*b->st[nr][ni]+dir];
+        int fail=0;
+        if((j=idxof(c,r-1,col))>=0 && b->st[r-1][j]>=0 && STEP[1][4*s+UP]   !=b->st[r-1][j]) fail=1;
+        if((j=idxof(c,r+1,col))>=0 && b->st[r+1][j]>=0 && STEP[1][4*s+DOWN] !=b->st[r+1][j]) fail=1;
+        if((j=idxof(c,r,col-1))>=0 && b->st[r][j]>=0   && STEP[1][4*s+LEFT] !=b->st[r][j])   fail=1;
+        if((j=idxof(c,r,col+1))>=0 && b->st[r][j]>=0   && STEP[1][4*s+RIGHT]!=b->st[r][j])   fail=1;
+        int cell = CELL[1][s];
+        if(fail || (b->mask & ((u128)1<<cell))){ b_unwind(b,c,mark); return 0; }
+        b->st[r][i]=s;
+        b->mask |= (u128)1 << cell;
+        b->pre[cell] = (int16_t)v;
+        if(!b_after_cover(c, b, cell, crow)){ b_unwind(b,c,mark); return 0; }
+    }
+    return 1;
+}
+
+static int filter_B(CTX*c, BCTX*bs, int nlive, int mark, int crow){
+    int nnew=0, nc=c->nc[crow];
+    for(int i=0;i<nlive;i++){
+        for(int j=0;j<nc;j++) bs[i].st[crow][j]=UNRES;
+        if(apply_B(&bs[i], c, mark, crow)){
+            if(nnew!=i){ BCTX tmp=bs[nnew]; bs[nnew]=bs[i]; bs[i]=tmp; }
+            nnew++;
+        }
+    }
+    return nnew;
+}
+
+static void finish_dual(CTX*c, BCTX*bs, int nlive){
+    for(int j=0;j<4;j++){
+        int sA = STEP[0][4*c->st[0][N][j]+DOWN];
+        u128 bitA = (u128)1 << CELL[0][sA];
+        if(c->mask[0] & bitA) continue;
+        if((c->mask[0]|bitA) != FULL[0]) continue;
+        for(int k=0;k<nlive;k++){
+            int sB = STEP[1][4*bs[k].st[N][j]+DOWN];
+            u128 bitB = (u128)1 << CELL[1][sB];
+            if(bs[k].mask & bitB) continue;
+            if((bs[k].mask|bitB) != FULL[1]) continue;
+            emit(c, c->cols[N][j]);
+        }
+    }
+}
 
 static void finish(CTX*c){
     for(int j=0;j<4;j++){
@@ -297,6 +434,28 @@ static void dfs(CTX*c, int r){
     }
 }
 
+static void dfs_dual(CTX*c, int r, BCTX *bs, int nlive){
+    if(r > N){ if(c->ncomp[N]==1) finish_dual(c, bs, nlive); return; }
+    int pmin = c->cols[r-1][0], pmax = c->cols[r-1][c->nc[r-1]-1];
+    for(int f=0; f<FPn; f++){
+        for(int s = pmin - FPspan[f]; s <= pmax; s++){
+            if(!place_row(c, r, f, s)) continue;
+            c->nodes++;
+            int mark = c->trn;
+            if(flood(c, r)){
+                int nnew = filter_B(c, bs, nlive, mark, r);
+                if(nnew){
+                    c->fs_f[r]=(int8_t)f; c->fs_s[r]=(int8_t)(s - pmin);
+                    dfs_dual(c, r+1, bs, nnew);
+                    for(int i=0;i<nnew;i++) b_unwind(&bs[i], c, mark);
+                }
+            }
+            unwind(c, mark);
+            c->nc[r]=0;
+        }
+    }
+}
+
 #ifdef _OPENMP
 static void add_p2(long long nodes, long long sols){
     #pragma omp atomic
@@ -333,6 +492,59 @@ static void dfs_split(CTX *c, int r){
                 #pragma omp task firstprivate(snap, nr) untied
                 dfs_split(&snap, nr);
                 continue;
+            }
+            unwind(c, mark);
+            c->nc[r]=0;
+        }
+    }
+}
+
+static void dfs_dual_split(CTX *c, int r, BCTX *bs, int nlive){
+    if(r > N){
+        if(c->ncomp[N]==1) finish_dual(c, bs, nlive);
+        add_p2(c->nodes, c->sols);
+        return;
+    }
+    if(r >= g_cutoff){
+        dfs_dual(c, r, bs, nlive);
+        add_p2(c->nodes, c->sols);
+        return;
+    }
+    int pmin = c->cols[r-1][0], pmax = c->cols[r-1][c->nc[r-1]-1];
+    for(int f=0; f<FPn; f++){
+        for(int s = pmin - FPspan[f]; s <= pmax; s++){
+            if(!place_row(c, r, f, s)) continue;
+            int mark = c->trn;
+            if(flood(c, r)){
+                int nnew = filter_B(c, bs, nlive, mark, r);
+                if(nnew){
+                    c->fs_f[r]=(int8_t)f; c->fs_s[r]=(int8_t)(s - pmin);
+                    CTX snap = *c;
+                    snap.nodes = 0;
+                    snap.sols = 0;
+                    int nr = r+1;
+                    BCTX *bsnap = malloc(sizeof(BCTX)*(size_t)nnew);
+                    if(!bsnap){
+                        dfs_dual(c, nr, bs, nnew);
+                        for(int i=0;i<nnew;i++) b_unwind(&bs[i], c, mark);
+                        unwind(c, mark);
+                        c->nc[r]=0;
+                        add_p2(c->nodes, c->sols);
+                        c->nodes = 0; c->sols = 0;
+                        continue;
+                    }
+                    memcpy(bsnap, bs, sizeof(BCTX)*(size_t)nnew);
+                    for(int i=0;i<nnew;i++) b_unwind(&bs[i], c, mark);
+                    unwind(c, mark);
+                    c->nc[r]=0;
+                    add_p2(1, 0);
+                    #pragma omp task firstprivate(snap, nr, bsnap, nnew) untied
+                    {
+                        dfs_dual_split(&snap, nr, bsnap, nnew);
+                        free(bsnap);
+                    }
+                    continue;
+                }
             }
             unwind(c, mark);
             c->nc[r]=0;
@@ -405,12 +617,12 @@ static void *cpu_watch(void *arg){
         if(w->dual){
             if(d > 0){
                 fprintf(stderr,
-                    "cpu %.0fs  roots %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.2f Mnodes/s  ETA %.0fs\n",
+                    "cpu %.0fs  starts %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.2f Mnodes/s  ETA %.0fs\n",
                     elapsed, d, w->ntotal, pct, s, n, node_s/1e6,
                     (double)(w->ntotal-d)/unit_s);
             } else {
                 fprintf(stderr,
-                    "cpu %.0fs  roots %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.2f Mnodes/s\n",
+                    "cpu %.0fs  starts %lld/%lld (%.2f%%)  rawsols=%lld  nodes=%lld  %.2f Mnodes/s\n",
                     elapsed, d, w->ntotal, pct, s, n, node_s/1e6);
             }
         } else if(d > 0){
@@ -478,44 +690,36 @@ int main(int argc, char**argv){
     long long tnodes=0, tsols=0;
 
     if(NB==2){
+        int nB = nstates[1];
+        NB = 1;
 #ifdef _OPENMP
-        g_cutoff = N - 5;
-        if(g_cutoff < 1) g_cutoff = 1;
-        long long nA = hi - lo;
-        long long nB = nstates[1];
-        long long ntotal = nA * nB;
-        fprintf(stderr,"dual: OpenMP threads=%d  task-split until row %d  root-pairs=%lld\n",
-                omp_get_max_threads(), g_cutoff, ntotal);
+        /* Split only the first two rows. Deeper split copies every live BCTX
+           (~1KB each, up to all B states) and can blow RAM; 46 A-starts plus
+           row-1/2 tasks are enough work for 8 cores. */
+        g_cutoff = 3;
+        if(g_cutoff > N) g_cutoff = N;
+        if(g_cutoff < 2) g_cutoff = 2;
+        long long ntotal = hi - lo;
+        fprintf(stderr,"dual: shared-A over %d B states, OpenMP threads=%d  task-split until row %d  A-starts=%lld\n",
+                nB, omp_get_max_threads(), g_cutoff, ntotal);
         g_p2done = 0; g_p2nodes = 0; g_p2sols = 0;
         CpuWatch watch = {1, &g_p2done, &g_p2nodes, &g_p2sols, ntotal, 1, omp_get_wtime()};
         pthread_t wtid;
         pthread_create(&wtid, NULL, cpu_watch, &watch);
-        if(g_cutoff <= 1){
-            #pragma omp parallel for schedule(dynamic,1)
-            for(long long k=0; k<ntotal; k++){
-                int siA = lo + (int)(k / nB);
-                int sB  = (int)(k % nB);
+        #pragma omp parallel
+        {
+            #pragma omp for schedule(dynamic,1)
+            for(int siA=lo; siA<hi; siA++){
                 CTX c;
-                init_ctx(&c, starts[0][siA], sB, stdout);
-                dfs(&c, 1);
-                add_p2(c.nodes, c.sols);
+                init_ctx(&c, starts[0][siA], 0, stdout);
+                BCTX *bs = malloc(sizeof(BCTX)*(size_t)nB);
+                if(!bs){ fprintf(stderr,"out of memory\n"); continue; }
+                for(int sB=0; sB<nB; sB++) init_B(&bs[sB], sB);
+                dfs_dual_split(&c, 1, bs, nB);
+                #pragma omp taskwait
+                free(bs);
                 #pragma omp atomic
                 g_p2done++;
-            }
-        } else {
-            #pragma omp parallel
-            {
-                #pragma omp for schedule(dynamic,1)
-                for(long long k=0; k<ntotal; k++){
-                    int siA = lo + (int)(k / nB);
-                    int sB  = (int)(k % nB);
-                    CTX c;
-                    init_ctx(&c, starts[0][siA], sB, stdout);
-                    dfs_split(&c, 1);
-                    #pragma omp taskwait
-                    #pragma omp atomic
-                    g_p2done++;
-                }
             }
         }
         tnodes = g_p2nodes; tsols = g_p2sols;
@@ -523,12 +727,14 @@ int main(int argc, char**argv){
         pthread_join(wtid, NULL);
 #else
         for(int siA=lo; siA<hi; siA++){
-            for(int sB=0; sB<nstates[1]; sB++){
-                CTX c;
-                init_ctx(&c, starts[0][siA], sB, stdout);
-                dfs(&c, 1);
-                tnodes += c.nodes; tsols += c.sols;
-            }
+            CTX c;
+            init_ctx(&c, starts[0][siA], 0, stdout);
+            BCTX *bs = malloc(sizeof(BCTX)*(size_t)nB);
+            if(!bs){ fprintf(stderr,"out of memory\n"); return 1; }
+            for(int sB=0; sB<nB; sB++) init_B(&bs[sB], sB);
+            dfs_dual(&c, 1, bs, nB);
+            tnodes += c.nodes; tsols += c.sols;
+            free(bs);
         }
 #endif
     } else if(D == 0){

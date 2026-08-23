@@ -9,7 +9,9 @@ run() {
   local tag=$1; shift
   echo "=== $tag ==="
   # sols on stdout, progress on stderr (also copied to .err so a stalled UI still has a log)
-  stdbuf -oL -eL "$@" > "runs/v3/${tag}.txt" 2> >(tee "runs/v3/${tag}.err" >&2)
+  # stderr to a file only — tee into the Cursor terminal can fill the pipe and stall the watcher
+  echo "progress: tail -f runs/v3/${tag}.err"
+  stdbuf -oL -eL "$@" > "runs/v3/${tag}.txt" 2> "runs/v3/${tag}.err"
   python3 sp_dedupe.py "runs/v3/${tag}.txt" | tee "runs/v3/${tag}.dedupe"
 }
 
@@ -19,7 +21,4 @@ run n11_721 ./sp_search tables_7_2_1.txt 11 7 0 --holes
 echo "=== V3 dual 11, 7x2x1 x 5x3x1, holes ON (expect empty) ==="
 run dual46_on ./sp_search tables_7_2_1.txt 11 7 0 0 46 tables_5_3_1.txt --holes
 
-echo "=== V3 dual 11, 7x2x1 x 5x3x1, holes OFF (H2 ratio) ==="
-run dual46_off ./sp_search tables_7_2_1.txt 11 7 0 0 46 tables_5_3_1.txt
-
-echo "=== V3 DUAL DONE ==="
+echo "=== V3 DUAL ON DONE (holes-OFF is not auto-started; run it yourself if you want H2) ==="
